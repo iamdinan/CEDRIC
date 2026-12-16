@@ -106,3 +106,12 @@ def test_vocabulary_change_does_not_clip_speech(stt):
         stt.set_grammar(["open youtube", "youtube"])
         stt._get_recognizer().FinalResult()  # a new recognizer holds no audio from before
         assert stt.recognize_stream(mic) == ("open youtube", False)
+
+
+def test_abort_drops_what_was_said(stt):
+    """A click ends listening at once, and the next utterance must not contain the old audio."""
+    stt.set_grammar(["open youtube", "open github"])
+    mic = FakeMic(synthesize("open github"))
+    assert stt.recognize_stream(mic, abort=lambda: mic.index >= 20) == ("", True)
+    assert mic.index == 20
+    assert stt.recognize_stream(FakeMic(synthesize("open youtube"))) == ("open youtube", False)

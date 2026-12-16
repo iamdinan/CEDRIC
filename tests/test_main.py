@@ -6,6 +6,7 @@ import pytest
 import cedric.main as main_module
 from cedric.core.router import RoutingResult
 from cedric.main import CedricAssistant
+from cedric.ui.bridge import UiBridge
 
 
 @pytest.fixture
@@ -14,6 +15,7 @@ def assistant(monkeypatch):
     a = CedricAssistant.__new__(CedricAssistant)  # skip loading models and devices
     for name in ("speaker", "audio_manager", "stt", "router", "wakeword_engine"):
         setattr(a, name, MagicMock())
+    a.ui = UiBridge()
     a.state = a.STATE_IDLE
     a.is_running = True
     a.sleep_paused = a._wake_requested = False

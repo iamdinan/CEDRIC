@@ -103,12 +103,17 @@ class VoskSTT:
         return rec
 
     def recognize_after_wake_word(
-        self, audio_stream_manager, lead_in: Sequence[bytes], keywords: AbstractSet[str], grace_sec: float
+        self,
+        audio_stream_manager,
+        lead_in: Sequence[bytes],
+        keywords: AbstractSet[str],
+        grace_sec: float,
+        abort: Callable[[], bool] = lambda: False,
     ) -> str:
         """Returns a command said in one breath with the wake word ("Cedric, open GitHub").
 
         lead_in is the audio up to now, wake word included. Returns an empty string if no
-        command starts within grace_sec. The keywords must be part of the grammar.
+        command starts within grace_sec, or if abort() says so. The keywords must be part of the grammar.
         """
         rec = self._get_recognizer()
         waiting = list(lead_in)
@@ -118,6 +123,9 @@ class VoskSTT:
 
         while True:
             now = time.monotonic()
+            if abort():
+                rec.FinalResult()
+                return ""
             if last_speech_time is None and not waiting and now - start_time > grace_sec:
                 return ""
             if last_speech_time is not None and now - last_speech_time > self.END_SILENCE_SEC:
@@ -144,11 +152,13 @@ class VoskSTT:
         audio_stream_manager,
         silence_timeout_sec: float = 5.0,
         stop_waiting: Callable[[], bool] = lambda: False,
+        abort: Callable[[], bool] = lambda: False,
     ) -> Tuple[str, bool]:
         """Listens until an utterance ends. Returns (transcript, timed_out).
 
         Also returns ("", True) when stop_waiting() says so, unless speech has begun. The
-        caller is expected to change the vocabulary then.
+        caller is expected to change the vocabulary then. abort() ends it in any case, even
+        in the middle of speech, and what was said is dropped.
 
         Uses the grammar first; if that yields nothing usable, the same audio is
         retried once with open vocabulary.
@@ -161,6 +171,9 @@ class VoskSTT:
         while True:
             now = time.monotonic()
 
+            if abort():
+                rec.FinalResult()  # otherwise the next utterance begins with this audio
+                return "", True
             if last_speech_time is None and now - start_time > silence_timeout_sec:
                 logger.info("Speech recognition timed out (initial silence).")
                 return "", True

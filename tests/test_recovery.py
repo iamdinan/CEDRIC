@@ -53,6 +53,7 @@ def test_gives_up_after_repeated_errors(assistant):
 
 def test_startup_crash_is_logged(monkeypatch, caplog):
     monkeypatch.setattr(main_module, "CedricAssistant", MagicMock(side_effect=ValueError("bad settings")))
+    monkeypatch.setattr(main_module.sys, "argv", ["run.py", "--no-ui"])
     monkeypatch.setattr(main_module.threading, "excepthook", main_module.threading.excepthook)
     with pytest.raises(SystemExit):
         main_module.main()

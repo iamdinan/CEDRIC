@@ -2,6 +2,7 @@
 
 import logging
 import math
+import time
 from typing import Callable, Optional
 
 import win32com.client
@@ -31,14 +32,16 @@ class SapiSpeaker:
         rate: int = 185,
         volume: float = 1.0,
         voice_id: Optional[str] = None,
-        on_start: Callable[[], None] = lambda: None,
+        on_start: Callable[[str], None] = lambda text: None,
         on_finish: Callable[[], None] = lambda: None,
+        should_stop: Callable[[], bool] = lambda: False,
     ):
         self.rate = rate
         self.volume = volume
         self.voice_id = voice_id
         self.on_start = on_start
         self.on_finish = on_finish
+        self.should_stop = should_stop
         self._voice = None
         self._init_voice()
 
@@ -59,16 +62,16 @@ class SapiSpeaker:
             logger.error(f"Failed to initialize SAPI5 speaker: {e}", exc_info=True)
 
     def speak(self, text: str) -> None:
-        """Speaks the text and blocks until it has finished."""
+        """Speaks the text and blocks until it has finished, or should_stop() says so."""
         if not text:
             return
 
         logger.info(f"Speaking: '{text}'")
-        self.on_start()
+        self.on_start(text)
         try:
             if self._voice is None:
                 self._init_voice()
-            if self._voice is not None:
+            if self._voice is not None and not self.should_stop():
                 self._speak_and_wait(text)
         except Exception as e:
             logger.error(f"Error during TTS speak: {e}", exc_info=True)
@@ -78,7 +81,12 @@ class SapiSpeaker:
 
     def _speak_and_wait(self, text: str) -> None:
         # Asynchronous with a deadline, so a hung audio device cannot freeze Cedric
+        deadline = time.monotonic() + 10 + 0.3 * len(text)
         self._voice.Speak(text, self._SPEAK_ASYNC | self._IS_NOT_XML)
-        if not self._voice.WaitUntilDone(10_000 + 300 * len(text)):
-            logger.error("Speech did not finish in time. Cancelling it.")
-            self._voice.Speak("", self._SPEAK_ASYNC | self._PURGE_BEFORE_SPEAK)
+        while not self._voice.WaitUntilDone(50):
+            is_late = time.monotonic() > deadline
+            if is_late:
+                logger.error("Speech did not finish in time. Cancelling it.")
+            if is_late or self.should_stop():
+                self._voice.Speak("", self._SPEAK_ASYNC | self._PURGE_BEFORE_SPEAK)
+                return

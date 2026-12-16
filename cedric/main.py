@@ -1,13 +1,14 @@
 """Cedric: main application and state machine."""
 
 import logging
+import os
 import random
 import sys
 import threading
 import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import win32api
 import win32event
@@ -24,6 +25,7 @@ from cedric.core.stt import DEFAULT_MODEL, VoskSTT
 from cedric.core.tts import SapiSpeaker
 from cedric.core.wakeword import PushToTalkTrigger, VoskWakeWordEngine
 from cedric.modes.explorer_nav import ExplorerNavMode
+from cedric.ui.bridge import Choice, Phase, Request, UiBridge
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -70,6 +72,8 @@ class CedricAssistant:
     YES_ANSWERS = {"yes", "yeah", "yep", "sure", "correct", "do it", "open"}
     NO_ANSWERS = {"no", "nope", "cancel", "never mind", "wrong"}
 
+    YES_NO_CHOICES = (Choice("Yes", "yes"), Choice("No", "no"))
+
     # Not in commands.yaml, but confirmed and run like the commands there
     QUIT_COMMAND = CommandEntry("quit", type="quit", reply="Goodbye.")
 
@@ -83,7 +87,8 @@ class CedricAssistant:
         "terminal": "wt.exe",
     }
 
-    def __init__(self, config_dir: Optional[str] = None):
+    def __init__(self, config_dir: Optional[str] = None, ui: Optional[UiBridge] = None):
+        self.ui = ui or UiBridge()
         config_path = Path(config_dir) if config_dir else PROJECT_ROOT / "cedric" / "config"
         self.settings_file = config_path / "settings.yaml"
         self.settings = self._load_settings()
@@ -104,8 +109,9 @@ class CedricAssistant:
             rate=tts_cfg.get("rate", 185),
             volume=tts_cfg.get("volume", 1.0),
             voice_id=tts_cfg.get("voice"),
-            on_start=self.audio_manager.pause,
+            on_start=self._on_speak,
             on_finish=self.audio_manager.resume,
+            should_stop=self.ui.is_interrupted,
         )
 
         self.registry = CommandRegistry(str(config_path / "commands.yaml"))
@@ -215,7 +221,7 @@ class CedricAssistant:
 
         self.is_running = True
         try:
-            while self.is_running:
+            while self.is_running and not self.ui.quit_requested:
                 self._run_guarded_step()
                 time.sleep(0.01)
         except KeyboardInterrupt:
@@ -270,6 +276,57 @@ class CedricAssistant:
         self.last_reply = text
         self.speaker.speak(text)
 
+    # --- On-screen interface ---
+
+    def _on_speak(self, text: str) -> None:
+        """Called by the speaker before everything it says, also from File Explorer mode."""
+        self.audio_manager.pause()
+        self._show_prompt(phase=Phase.SPEAKING, reply=text)
+
+    def _show_prompt(self, **changes: Any) -> None:
+        """Shows something new, with the choices that can be clicked now."""
+        dismiss = None
+        if self.state == self.STATE_LISTENING:
+            dismiss = ""
+        elif self.state == self.STATE_EXPLORER_NAV:
+            dismiss = "exit"
+        self.ui.prompt(choices=self._choices(), folder=self._folder_name(), dismiss=dismiss, **changes)
+
+    def _choices(self) -> Tuple[Choice, ...]:
+        """Returns the answers to the question that is open, if any."""
+        if self.state == self.STATE_AWAITING_CONFIRMATION:
+            return self.YES_NO_CHOICES
+        if self.state != self.STATE_EXPLORER_NAV:
+            return ()
+        if self.explorer_nav.pending_file:
+            return self.YES_NO_CHOICES
+        options = self.explorer_nav.ambiguous_options
+        if not options:
+            return ()
+        # Real names, because "report.pdf" and "report.docx" sound the same
+        numbered = enumerate(zip(self.explorer_nav.NUMBERS, options), start=1)
+        return (*(Choice(f"{i}   {option['name']}", word) for i, (word, option) in numbered), Choice("None", "none"))
+
+    def _folder_name(self) -> str:
+        if self.state != self.STATE_EXPLORER_NAV:
+            return ""
+        path = self.explorer_nav.current_path
+        return os.path.basename(path) or path
+
+    def _listen(self, silence_timeout: float, stop_waiting: Callable[[], bool] = lambda: False) -> Tuple[str, bool]:
+        """Waits for an utterance, or a click that stands for one. Returns (text, timed_out)."""
+        self.ui.show(phase=Phase.LISTENING, mic_lost=self.audio_manager.is_lost)
+        transcript, timed_out = self.stt.recognize_stream(
+            self.audio_manager, silence_timeout, stop_waiting=stop_waiting, abort=self.ui.is_interrupted
+        )
+        clicked = self.ui.take_answer()
+        if clicked is not None:
+            logger.info(f"Clicked: '{clicked}'")
+            return clicked, False
+        if transcript:
+            self.ui.show(heard=transcript)
+        return transcript, timed_out
+
     # --- States ---
 
     def _on_hotkey(self) -> None:
@@ -279,11 +336,18 @@ class CedricAssistant:
 
     def _handle_idle_state(self) -> None:
         """Waits for the hotkey or, unless told to stop listening, the wake word."""
+        self.ui.idle(self.sleep_paused, self.audio_manager.is_lost)
+        request = self.ui.take_request()
+        if request is Request.LISTEN:
+            self._on_hotkey()
+        elif request is not None:
+            self.sleep_paused = request is Request.SLEEP
+
         if self._wake_requested:
             self._wake_requested = False
             self._start_listening()
         elif self.sleep_paused:
-            time.sleep(0.05)
+            self.audio_manager.get_frame(timeout=0.05)  # drop it, so that waking up starts with fresh audio
         else:
             frame = self.audio_manager.get_frame(timeout=0.02)
             if frame and self.wakeword_engine.process_frame(frame) and not self._handle_one_breath_command():
@@ -292,17 +356,24 @@ class CedricAssistant:
     def _handle_one_breath_command(self) -> bool:
         """Runs a command that directly follows the wake word ("Cedric, open GitHub").
         Returns False if there is none, or if it was not understood."""
+        self.ui.prompt(phase=Phase.LISTENING, heard="", reply="")
         text = self.stt.recognize_after_wake_word(
-            self.audio_manager, self.wakeword_engine.take_recent_audio(), self.wakeword_engine.keywords, self.wake_grace
+            self.audio_manager,
+            self.wakeword_engine.take_recent_audio(),
+            self.wakeword_engine.keywords,
+            self.wake_grace,
+            abort=self.ui.is_interrupted,
         )
         if not text or self.router.route(text).status == "no_match":
             return False
+        self.ui.show(heard=text)
         self._route_utterance(text)
         return True
 
     def _start_listening(self) -> None:
         logger.info("Transitioning to LISTENING state.")
         self.state = self.STATE_LISTENING
+        self._show_prompt(phase=Phase.LISTENING, heard="", reply="")
         play_wake_beep(async_play=False)
         if not self.spoken_reply:
             return
@@ -311,7 +382,7 @@ class CedricAssistant:
 
     def _handle_listening_state(self) -> None:
         """Captures one utterance and acts on it."""
-        transcript, timed_out = self.stt.recognize_stream(self.audio_manager, self.silence_timeout)
+        transcript, timed_out = self._listen(self.silence_timeout)
         self.state = self.STATE_IDLE
         if timed_out:
             self.speaker.speak("Nothing heard.")
@@ -374,7 +445,7 @@ class CedricAssistant:
     def _handle_confirmation_state(self) -> None:
         """Waits for the answer to "Did you mean ...?"."""
         play_wake_beep(1200, 100)
-        transcript, _ = self.stt.recognize_stream(self.audio_manager, silence_timeout_sec=4.0)
+        transcript, _ = self._listen(4.0)
         command, self.pending_command = self.pending_command, None
         self.state = self.STATE_IDLE
 
@@ -401,9 +472,10 @@ class CedricAssistant:
 
         if self.explorer_nav.has_changed():
             self.explorer_nav.update()
-        transcript, _ = self.stt.recognize_stream(
-            self.audio_manager, silence_timeout_sec=3.0, stop_waiting=self.explorer_nav.has_changed
-        )
+            if self._choices() != self.ui.view.choices:  # following the window drops an open question
+                self._show_prompt(reply="")
+            self.ui.show(folder=self._folder_name())
+        transcript, _ = self._listen(3.0, stop_waiting=self.explorer_nav.has_changed)
         if not transcript:
             return
         if self.explorer_nav.has_changed():
@@ -434,6 +506,31 @@ def _claim_single_instance(name: str = "CedricVoiceAssistant") -> Optional[Any]:
     return handle
 
 
+def _create_app(ui: UiBridge) -> Optional[Any]:
+    """Returns the on-screen interface, or None if it does not work on this machine."""
+    try:
+        from cedric.ui.app import App
+
+        return App(ui)
+    except Exception:  # some Python installations come without Tkinter
+        setup_logging({})
+        logger.exception("Could not start the on-screen interface. Continuing without it.")
+        return None
+
+
+def _run_assistant(ui: UiBridge) -> bool:
+    """Runs Cedric until it is stopped. Returns False if it crashed."""
+    try:
+        CedricAssistant(ui=ui).start()
+        return True
+    except Exception:
+        # settings.yaml itself may be broken, in which case logging is not set up yet
+        if not logging.getLogger().handlers:
+            setup_logging({})
+        logger.critical("Cedric crashed", exc_info=True)
+        return False
+
+
 def main():
     threading.excepthook = _log_thread_exception
     instance = _claim_single_instance()
@@ -442,11 +539,8 @@ def main():
         logger.warning("Cedric is already running. This second copy will close.")
         return
 
-    try:
-        CedricAssistant().start()
-    except Exception:
-        # settings.yaml itself may be broken, in which case logging is not set up yet
-        if not logging.getLogger().handlers:
-            setup_logging({})
-        logger.critical("Cedric crashed", exc_info=True)
+    ui = UiBridge()
+    app = None if "--no-ui" in sys.argv[1:] else _create_app(ui)
+    succeeded = app.run(lambda: _run_assistant(ui)) if app else _run_assistant(ui)
+    if not succeeded:
         sys.exit(1)

@@ -66,6 +66,11 @@ class AudioStreamManager:
         except queue.Full:
             pass
 
+    @property
+    def is_lost(self) -> bool:
+        """True while there is no working microphone."""
+        return self._is_lost
+
     def start(self) -> bool:
         """Starts the audio capture stream. If that fails, get_frame keeps trying."""
         self._is_started = True
