@@ -4,12 +4,13 @@ import logging
 import os
 import re
 import time
+from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Optional, Set, Tuple
 
-import yaml
 from rapidfuzz import fuzz
 
 from cedric.core import explorer_window
+from cedric.core.config import load_config
 from cedric.core.priority import normal_priority
 
 logger = logging.getLogger("cedric.modes.explorer")
@@ -137,11 +138,10 @@ class ExplorerNavMode:
 
     @staticmethod
     def _load_aliases(alias_file: Optional[str]) -> Dict[str, str]:
-        if not alias_file or not os.path.isfile(alias_file):
+        if not alias_file:
             return {}
         try:
-            with open(alias_file, "r", encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
+            data = load_config(Path(alias_file))
             logger.info(f"Loaded {len(data)} explorer aliases from {alias_file}")
             return {k.lower().strip(): os.path.expanduser(v) for k, v in data.items()}
         except Exception as e:

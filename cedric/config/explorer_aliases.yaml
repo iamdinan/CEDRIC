@@ -1,5 +1,6 @@
 # Folder and file shortcuts for File Explorer mode
 # Format: spoken name: "folder or file path"
+# Put your own in explorer_aliases.local.yaml, which Git ignores.
 
 downloads: "~/Downloads"
 my downloads: "~/Downloads"
@@ -11,4 +12,3 @@ pictures: "~/Pictures"
 my pictures: "~/Pictures"
 music: "~/Music"
 videos: "~/Videos"
-cedric project: "C:/Users/DELL/Desktop/Dinan/Projects/CEDRIC"

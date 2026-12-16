@@ -5,8 +5,17 @@ The files are in `cedric/config/`. The first two can also be opened from the tra
 | File | Contents |
 |---|---|
 | `commands.yaml` | [Voice commands](#commands) |
-| `settings.yaml` | [Hotkey, wake word, voice, timeouts and app paths](#settings) |
+| `settings.yaml` | [Hotkey, wake word, voice and timeouts](#settings) |
 | `explorer_aliases.yaml` | [Folder shortcuts for File Explorer mode](#folder-shortcuts) |
+
+### Local files
+
+Put settings that belong only to your PC in `settings.local.yaml`, and your own folder shortcuts in `explorer_aliases.local.yaml`, next to the normal files. They need only the lines you want to add or change, and Git ignores them:
+
+```yaml
+tts:
+  rate: 160
+```
 
 ## Commands
 
@@ -59,13 +68,13 @@ The settings in `settings.yaml` you are most likely to change:
 | `tts.rate`, `tts.volume` | Speed in words per minute, and volume from 0 to 1 |
 | `explorer.start_folder` | Where File Explorer mode starts if no window is open |
 | `explorer.max_entries` | How many entries of a folder can be opened by name |
-| `paths` | Where apps are installed |
+| `paths` | Where apps are installed, in `settings.local.yaml` |
 
-Cedric looks for missing app paths when it starts. If it finds any, it rewrites `settings.yaml`, which removes comments.
+Cedric looks for missing app paths when it starts and saves what it finds in `settings.local.yaml`, which removes comments from that file. If it picks the wrong program, correct the path there.
 
 ## Folder shortcuts
 
-Each line in `explorer_aliases.yaml` is a spoken name and a folder or file. `~` is your user folder:
+Each line in `explorer_aliases.yaml` or `explorer_aliases.local.yaml` is a spoken name and a folder or file. `~` is your user folder:
 
 ```yaml
 invoices: "~/Documents/Invoices"

@@ -6,6 +6,9 @@ __pycache__/
 # Secrets
 .env*
 
+# Settings of one machine or user
+*.local.yaml
+
 # Cedric logs and recordings
 logs/
 *.wav

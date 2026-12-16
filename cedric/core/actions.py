@@ -2,11 +2,12 @@
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import webbrowser
 import winreg
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterator, List, Optional
 
 import psutil
 import win32com.client
@@ -20,8 +21,18 @@ from cedric.core.registry import CommandEntry
 logger = logging.getLogger("cedric.actions")
 
 
-def _squash(name: str) -> str:
-    return name.lower().replace(" ", "").replace("_", "")
+def _words(name: str) -> List[str]:
+    return [w for w in re.split(r"[\s_.()-]+", name.lower().removesuffix(".exe")) if w]
+
+
+def _is_named(name: str, app_key: str, exact: bool) -> bool:
+    """True if the name is that of the app or, unless exact, contains it as whole words:
+    "Google Chrome" is named "chrome", but "OpenCode" is not named "code"."""
+    words = _words(name)
+    if exact:
+        return "".join(words) == app_key
+    count = len(words)
+    return any("".join(words[i:j]) == app_key for i in range(count) for j in range(i + 1, count + 1))
 
 
 def _resolve_lnk_target(lnk_path: str) -> str:
@@ -40,17 +51,21 @@ def _files_under(folder: str, extension: str) -> Iterator[str]:
                 yield os.path.join(root, f)
 
 
-def _candidate_paths(app_name: str, configured_paths: Dict[str, str]) -> Iterator[str]:
+def _candidate_paths(app_name: str, configured_paths: Dict[str, str], exact: bool) -> Iterator[str]:
     """Yields possible locations of an application, most reliable first."""
-    app_key = _squash(app_name)
+    app_key = "".join(_words(app_name))
 
-    # 1. settings.yaml
+    # 1. The "paths" setting
     for key, path in configured_paths.items():
-        if app_key in _squash(key):
+        if _is_named(key, app_key, exact):
             yield os.path.expandvars(path or "")
 
     # 2. PATH
-    yield shutil.which(app_name) or ""
+    found = shutil.which(app_name) or ""
+    if found.lower().endswith((".cmd", ".bat")):
+        # VS Code puts bin\code.cmd on the PATH, which starts ..\Code.exe through a console
+        yield os.path.join(os.path.dirname(os.path.dirname(found)), f"{app_name}.exe")
+    yield found
     yield shutil.which(f"{app_name}.exe") or ""
 
     # 3. Registry App Paths
@@ -66,18 +81,27 @@ def _candidate_paths(app_name: str, configured_paths: Dict[str, str]) -> Iterato
     # 4. Start Menu shortcuts
     for base in ("%APPDATA%", "%ALLUSERSPROFILE%"):
         for lnk in _files_under(rf"{base}\Microsoft\Windows\Start Menu\Programs", ".lnk"):
-            if app_key in _squash(os.path.basename(lnk)[:-4]):
+            name = os.path.basename(lnk)[:-4]
+            if _is_named(name, app_key, exact):
                 yield _resolve_lnk_target(lnk)
+            elif app_key in "".join(_words(name)):  # "Visual Studio Code" starts Code.exe
+                target = _resolve_lnk_target(lnk)
+                if _is_named(os.path.basename(target), app_key, exact=True):
+                    yield target
 
     # 5. Per-user installs
     for exe in _files_under(r"%LOCALAPPDATA%\Programs", ".exe"):
-        if app_key in _squash(os.path.basename(exe)):
+        if _is_named(os.path.basename(exe), app_key, exact):
             yield exe
 
 
-def resolve_exe_path(app_name: str, configured_paths: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """Returns the first existing executable found for an application, or None."""
-    return next((p for p in _candidate_paths(app_name, configured_paths or {}) if os.path.isfile(p)), None)
+def resolve_exe_path(
+    app_name: str, configured_paths: Optional[Dict[str, str]] = None, exact: bool = False
+) -> Optional[str]:
+    """Returns the first existing executable found for an application, or None.
+
+    With exact=True a longer name does not count, so that "code" does not find "Claude Code"."""
+    return next((p for p in _candidate_paths(app_name, configured_paths or {}, exact) if os.path.isfile(p)), None)
 
 
 def focus_window_by_process_name(process_name: str) -> bool:
