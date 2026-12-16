@@ -1,57 +1,43 @@
-"""Unit tests for commands registry loading and validation."""
+"""Unit tests for loading commands.yaml."""
 
-import os
 from pathlib import Path
 import pytest
-from cedric.core.registry import CommandRegistry
+from cedric.core.registry import CommandEntry, CommandRegistry
 
 COMMANDS_FILE = Path(__file__).resolve().parent.parent / "cedric" / "config" / "commands.yaml"
 
 
-def test_registry_loading():
-    registry = CommandRegistry(str(COMMANDS_FILE))
-    commands = registry.all_commands()
-    assert len(commands) == 15, f"Expected 15 commands, got {len(commands)}"
+@pytest.fixture
+def registry():
+    return CommandRegistry(str(COMMANDS_FILE))
 
 
-def test_registry_expected_command_ids():
-    registry = CommandRegistry(str(COMMANDS_FILE))
-    expected_ids = {
+def test_expected_commands(registry):
+    assert set(registry.commands) == {
         "youtube", "file_explorer", "vscode", "github", "mail",
         "whatsapp", "claude", "gemini", "chatgpt", "settings",
-        "terminal", "antigravity", "opencode", "postman", "spotify"
+        "terminal", "antigravity", "opencode", "postman", "spotify",
     }
-    actual_ids = {cmd.id for cmd in registry.all_commands()}
-    assert actual_ids == expected_ids
 
 
-def test_registry_command_attributes():
-    registry = CommandRegistry(str(COMMANDS_FILE))
-    yt = registry.get("youtube")
-    assert yt is not None
-    assert yt.type == "url"
-    assert yt.needs_internet is True
-    assert yt.browser == "chrome"
-    assert "https://www.youtube.com" in yt.target
-    assert isinstance(yt.description, str)
-    assert isinstance(yt.parameters, dict)
+def test_command_attributes(registry):
+    youtube = registry.commands["youtube"]
+    assert youtube.type == "url"
+    assert youtube.target == "https://www.youtube.com"
+    assert youtube.browser == "chrome"
+    assert youtube.needs_internet is True
 
-    explorer = registry.get("file_explorer")
-    assert explorer is not None
-    assert explorer.type == "special"
-    assert explorer.needs_internet is False
-
-    settings = registry.get("settings")
-    assert settings is not None
-    assert settings.type == "uri"
-    assert settings.target == "ms-settings:"
+    assert registry.commands["file_explorer"].type == "special"
+    assert registry.commands["settings"].target == "ms-settings:"
 
 
-def test_registry_spoken_phrases():
-    registry = CommandRegistry(str(COMMANDS_FILE))
+def test_defaults():
+    cmd = CommandEntry.from_dict({"id": "notes", "name": "Notes", "unknown_key": 1})
+    assert cmd.reply == "Opening Notes."
+    assert cmd.aliases == []
+    assert cmd.needs_internet is False
+
+
+def test_spoken_phrases(registry):
     phrases = registry.get_all_spoken_phrases()
-    assert "youtube" in phrases
-    assert "visual studio code" in phrases
-    assert "file explorer" in phrases
-    assert "whatsapp" in phrases
-
+    assert {"youtube", "visual studio code", "file explorer", "whatsapp"} <= set(phrases)

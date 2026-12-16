@@ -1,63 +1,57 @@
-# Cedric Commands Registry (commands.yaml)
-# Phase 1 Command Registry with Phase 2 LLM prompt hooks (description, parameters)
+# Cedric's voice commands.
+#   aliases: other spoken names ("open <name>" and "open <alias>" work automatically)
+#   type:    url | exe | uri | shell | special (File Explorer mode)
+#   browser: chrome; omit to use the default browser (url only)
+#   fallback_exe: launched if the URI cannot be opened (uri only)
+#   needs_internet: true to check the connection first (default false)
+#   reply:   spoken before launching (default "Opening <name>.")
+#   description: not used yet, kept for the planned LLM router (see docs/design.md)
 
 - id: youtube
   name: YouTube
   description: "Opens YouTube website in Google Chrome"
-  parameters: {}
-  aliases: ["youtube", "you tube"]
+  aliases: ["you tube"]
   type: url
   target: "https://www.youtube.com"
   browser: chrome
   needs_internet: true
-  reply: "Opening YouTube."
 
 - id: file_explorer
   name: File Explorer
   description: "Enters Cedric voice-driven File Explorer navigation mode"
-  parameters: {}
-  aliases: ["file explorer", "explorer", "files"]
+  aliases: ["explorer", "files"]
   type: special
   target: "explorer_nav"
-  needs_internet: false
-  reply: "Opening File Explorer."
 
 - id: vscode
   name: Visual Studio Code
   description: "Launches or focuses Visual Studio Code editor"
-  parameters: {}
-  aliases: ["vs code", "vscode", "visual studio code", "code editor"]
+  aliases: ["vs code", "vscode", "code editor"]
   type: exe
   target: "vscode"
-  needs_internet: false
   reply: "Opening VS Code."
 
 - id: github
   name: GitHub
   description: "Opens GitHub website in Google Chrome"
-  parameters: {}
-  aliases: ["github", "git hub"]
+  aliases: ["git hub"]
   type: url
   target: "https://github.com"
   browser: chrome
   needs_internet: true
-  reply: "Opening GitHub."
 
 - id: mail
   name: Gmail
   description: "Opens Gmail / Google Mail in Google Chrome"
-  parameters: {}
-  aliases: ["mail", "mails", "gmail", "email"]
+  aliases: ["mail", "mails", "email"]
   type: url
   target: "https://mail.google.com"
   browser: chrome
   needs_internet: true
-  reply: "Opening Gmail."
 
 - id: whatsapp
   name: WhatsApp Web
   description: "Opens WhatsApp Web in Google Chrome"
-  parameters: {}
   aliases: ["whatsapp", "whats app"]
   type: url
   target: "https://web.whatsapp.com"
@@ -68,7 +62,6 @@
 - id: claude
   name: Claude AI
   description: "Opens Claude AI website in Google Chrome"
-  parameters: {}
   aliases: ["claude", "clawed", "cloud"]
   type: url
   target: "https://claude.ai"
@@ -79,7 +72,6 @@
 - id: gemini
   name: Google Gemini
   description: "Opens Google Gemini website in Google Chrome"
-  parameters: {}
   aliases: ["gemini"]
   type: url
   target: "https://gemini.google.com"
@@ -90,71 +82,51 @@
 - id: chatgpt
   name: ChatGPT
   description: "Opens ChatGPT website in Google Chrome"
-  parameters: {}
-  aliases: ["chat gpt", "chatgpt"]
+  aliases: ["chat gpt"]
   type: url
   target: "https://chatgpt.com"
   browser: chrome
   needs_internet: true
-  reply: "Opening ChatGPT."
 
 - id: settings
   name: Windows Settings
   description: "Opens Windows Settings app"
-  parameters: {}
-  aliases: ["settings", "windows settings"]
+  aliases: ["settings"]
   type: uri
   target: "ms-settings:"
-  needs_internet: false
-  reply: "Opening Windows Settings."
 
 - id: terminal
   name: Windows Terminal
   description: "Launches Windows Terminal command line"
-  parameters: {}
   aliases: ["terminal", "new terminal", "command line"]
   type: exe
   target: "wt.exe"
-  needs_internet: false
   reply: "Opening Terminal."
 
 - id: antigravity
   name: Antigravity
   description: "Launches or focuses Antigravity application"
-  parameters: {}
-  aliases: ["antigravity", "anti gravity"]
+  aliases: ["anti gravity"]
   type: exe
   target: "antigravity"
-  needs_internet: false
-  reply: "Opening Antigravity."
 
 - id: opencode
   name: OpenCode
   description: "Launches or focuses OpenCode desktop application"
-  parameters: {}
-  aliases: ["opencode", "open code"]
+  aliases: ["open code"]
   type: exe
   target: "opencode"
-  needs_internet: false
-  reply: "Opening OpenCode."
 
 - id: postman
   name: Postman
   description: "Launches or focuses Postman API client"
-  parameters: {}
-  aliases: ["postman", "post man"]
+  aliases: ["post man"]
   type: exe
   target: "postman"
-  needs_internet: false
-  reply: "Opening Postman."
 
 - id: spotify
   name: Spotify
   description: "Launches or focuses Spotify music player"
-  parameters: {}
-  aliases: ["spotify"]
   type: uri
   target: "spotify:"
   fallback_exe: "spotify"
-  needs_internet: false
-  reply: "Opening Spotify."

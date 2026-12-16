@@ -1,210 +1,207 @@
-"""Speech-to-Text (STT) interface and Vosk implementation with grammar and open-vocabulary modes."""
+"""Speech-to-text using Vosk, with grammar-restricted and open-vocabulary modes."""
 
-import os
-import re
 import json
-import time
 import logging
-from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple, Dict, Any
+import time
+from pathlib import Path
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from vosk import KaldiRecognizer, Model, SetLogLevel
+
+from cedric.core.isolated import IsolatedRecognizer
 
 logger = logging.getLogger("cedric.stt")
 
-# BUG-01 fix: strip [unk] tokens that Vosk emits for unrecognised words before
-# the result reaches any routing or matching logic.
-_UNK_PATTERN = re.compile(r"\[unk\]", re.IGNORECASE)
+MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
+DEFAULT_MODEL = "vosk-model-small-en-us-0.15"
 
 
-def _strip_unk(text: str) -> str:
-    """Removes Vosk '[unk]' tokens and collapses leftover whitespace."""
-    return re.sub(r"\s+", " ", _UNK_PATTERN.sub("", text)).strip()
+def _clean_text(result_json: str) -> str:
+    """Extracts the text from a Vosk result, without the '[unk]' tokens for unrecognised words."""
+    raw = json.loads(result_json).get("text", "")
+    if raw:
+        logger.info(f"Heard: '{raw}'")
+    return _strip_unknown(raw)
 
 
-class STTEngine(ABC):
-    """Abstract interface for speech recognition engines."""
-
-    @abstractmethod
-    def set_grammar(self, phrases: List[str]) -> None:
-        """Sets or restricts recognition grammar to the specified phrases."""
-        pass
-
-    @abstractmethod
-    def recognize_stream(
-        self,
-        audio_stream_manager,
-        silence_timeout_sec: float = 5.0,
-    ) -> Tuple[str, bool]:
-        """Recognizes speech from audio stream until utterance completes or timeout occurs.
-        Returns: (transcript, is_timeout)
-        """
-        pass
+def _strip_unknown(text: str) -> str:
+    return " ".join(text.replace("[unk]", " ").split())
 
 
-class VoskSTT(STTEngine):
-    """Vosk speech recognition engine supporting both grammar-constrained and open-vocabulary modes."""
+def _after_keyword(words: List[str], keywords: AbstractSet[str]) -> str:
+    """Returns what follows the last keyword, or an empty string if there is none."""
+    last = max((i for i, word in enumerate(words) if word in keywords), default=len(words))
+    return " ".join(words[last + 1:])
 
-    def __init__(self, model_path: Optional[str] = None, model_name: str = "vosk-model-small-en-us-0.15", sample_rate: int = 16000):
+
+class VoskSTT:
+    """Vosk speech recognition."""
+
+    # Seconds of silence that end an utterance, and the longest utterance allowed
+    END_SILENCE_SEC = 1.2
+    MAX_UTTERANCE_SEC = 15.0
+
+    # Frames (of 32 ms) to hand back when stop_waiting() ends the wait. Speech may just have
+    # begun, and the recognizer for the next vocabulary would miss it. Never do this when the
+    # same recognizer goes on: Vosk keeps undecoded audio and would hear it twice.
+    PUT_BACK_FRAMES = 10
+
+    # Always in the grammar, whatever the commands or folder contents are
+    CONTROL_WORDS = (
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "zero",
+        "yes", "no", "cancel", "stop", "exit", "done", "back", "up", "more", "help",
+        "open", "launch", "start", "go", "to", "read", "show", "this", "folder", "files",
+        "[unk]",
+    )
+
+    def __init__(self, model_path: Optional[str] = None, model_name: str = DEFAULT_MODEL, sample_rate: int = 16000):
         self.sample_rate = sample_rate
-        self.model_path = model_path
-        self.model_name = model_name
-        self.model = None
-        self._grammar_json: Optional[str] = None
-        self._init_model()
+        self._grammar_json: Optional[str] = None  # None = open vocabulary
+        # Recognizers in this process are kept and reused, because creating many of them
+        # crashes libvosk. Vocabularies that keep changing belong in the isolated one.
+        self._recognizers: Dict[Optional[str], Any] = {}
+        self._use_isolated = False
 
-    def _init_model(self) -> None:
-        from vosk import Model, SetLogLevel
-        SetLogLevel(-1) # Suppress noisy Vosk C++ logs
-
-        # Priority 1: explicitly passed model_path
-        if self.model_path and os.path.isdir(self.model_path):
-            logger.info(f"Loading Vosk model from directory: {self.model_path}")
-            self.model = Model(self.model_path)
-            return
-
-        # Priority 2: local models/ directory inside CEDRIC
-        local_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "models", self.model_name)
-        if os.path.isdir(local_dir):
-            logger.info(f"Loading Vosk model from local models folder: {local_dir}")
-            self.model = Model(local_dir)
-            return
-
-        # Priority 3: standard ~/.cache/vosk or download by model_name
-        logger.info(f"Loading Vosk model '{self.model_name}' via vosk.Model...")
-        try:
-            self.model = Model(model_name=self.model_name)
-            logger.info("Vosk model loaded successfully.")
-        except Exception as e:
-            logger.error(f"Failed to load Vosk model: {e}", exc_info=True)
-            self.model = None
-
-    def build_grammar(self, phrases: List[str]) -> str:
-        """Constructs a Vosk grammar JSON string from phrases.
-        Vosk expects a JSON list of words/phrases plus '[unk]' for unknown tokens.
-        """
-        unique_tokens = set()
-        for p in phrases:
-            cleaned = p.strip().lower()
-            if cleaned:
-                unique_tokens.add(cleaned)
-                for w in cleaned.split():
-                    unique_tokens.add(w)
-
-        # Always include numbers and control words
-        extra_tokens = [
-            "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "zero",
-            "yes", "no", "cancel", "stop", "exit", "done", "back", "up", "more", "help",
-            "open", "launch", "start", "go", "to", "read", "show", "this", "folder", "files",
-            "[unk]"
-        ]
-        unique_tokens.update(extra_tokens)
-        
-        grammar_list = sorted(list(unique_tokens))
-        return json.dumps(grammar_list)
-
-    def set_grammar(self, phrases: List[str]) -> None:
-        """Configures the active grammar for recognition."""
-        if not phrases:
-            self._grammar_json = None
-            return
-        self._grammar_json = self.build_grammar(phrases)
-        logger.debug(f"Grammar set with {len(phrases)} base phrases.")
-
-    def _create_recognizer(self, use_grammar: bool = True):
-        from vosk import KaldiRecognizer
-        if self.model is None:
-            return None
-
-        if use_grammar and self._grammar_json:
-            return KaldiRecognizer(self.model, self.sample_rate, self._grammar_json)
+        SetLogLevel(-1)  # suppress noisy Vosk C++ logs
+        path = Path(model_path) if model_path else MODELS_DIR / model_name
+        if path.is_dir():
+            logger.info(f"Loading Vosk model from {path}")
+            self.model = Model(str(path))
         else:
-            return KaldiRecognizer(self.model, self.sample_rate)
+            logger.info(f"Vosk model not found at {path}. Looking up '{model_name}' (may download it)...")
+            self.model = Model(model_name=model_name)
+        self._isolated = IsolatedRecognizer(str(path.resolve()) if path.is_dir() else model_name, sample_rate)
 
-    def recognize_stream(
+    def set_grammar(self, phrases: List[str], isolated: bool = False) -> None:
+        """Restricts recognition to these phrases and their words. An empty list means open vocabulary.
+
+        Use isolated=True for vocabularies that keep changing. Its worker process runs until
+        the next call without it.
+        """
+        cleaned = {p.strip().lower() for p in phrases} - {""}
+        words = {w for p in cleaned for w in p.split()}
+        self._grammar_json = json.dumps(sorted(cleaned | words | set(self.CONTROL_WORDS))) if cleaned else None
+        self._use_isolated = isolated and bool(cleaned)
+        if self._use_isolated:
+            self._isolated.set_grammar(self._grammar_json)
+        elif not isolated:
+            self._isolated.close()
+
+    def close(self) -> None:
+        self._isolated.close()
+
+    def _get_recognizer(self, use_grammar: bool = True) -> Any:
+        """Returns a clean recognizer for the active grammar, reusing an earlier one if possible."""
+        if use_grammar and self._use_isolated:
+            rec = self._isolated
+        else:
+            key = self._grammar_json if use_grammar else None
+            if key not in self._recognizers:
+                self._recognizers[key] = KaldiRecognizer(self.model, self.sample_rate, *([key] if key else []))
+            rec = self._recognizers[key]
+        rec.Reset()
+        return rec
+
+    def recognize_after_wake_word(
         self,
         audio_stream_manager,
-        silence_timeout_sec: float = 5.0,
-    ) -> Tuple[str, bool]:
-        """Listens from the audio stream. Uses grammar recognition first;
-        if empty, retries with open-vocabulary recognizer as required by Section 5.
+        lead_in: Sequence[bytes],
+        keywords: AbstractSet[str],
+        grace_sec: float,
+        abort: Callable[[], bool] = lambda: False,
+    ) -> str:
+        """Returns a command said in one breath with the wake word ("Cedric, open GitHub").
+
+        lead_in is the audio up to now, wake word included. Returns an empty string if no
+        command starts within grace_sec, or if abort() says so. The keywords must be part of the grammar.
         """
-        if self.model is None:
-            logger.error("Vosk model is not initialized.")
-            return "", True
-
-        rec = self._create_recognizer(use_grammar=True)
-        if rec is None:
-            return "", True
-
+        rec = self._get_recognizer()
+        waiting = list(lead_in)
         start_time = time.monotonic()
         last_speech_time = None
-        has_started_speaking = False
+        heard: List[str] = []
+
+        while True:
+            now = time.monotonic()
+            if abort():
+                rec.FinalResult()
+                return ""
+            if last_speech_time is None and not waiting and now - start_time > grace_sec:
+                return ""
+            if last_speech_time is not None and now - last_speech_time > self.END_SILENCE_SEC:
+                break
+            if now - start_time > self.MAX_UTTERANCE_SEC:
+                break
+
+            frame = waiting.pop(0) if waiting else audio_stream_manager.get_frame(timeout=0.05)
+            if not frame:
+                continue
+            if rec.AcceptWaveform(frame):
+                heard += _clean_text(rec.Result()).split()
+                if _after_keyword(heard, keywords):
+                    return _after_keyword(heard, keywords)
+            else:
+                partial = _strip_unknown(json.loads(rec.PartialResult()).get("partial", "")).split()
+                if _after_keyword(heard + partial, keywords):
+                    last_speech_time = now
+
+        return _after_keyword(heard + _clean_text(rec.FinalResult()).split(), keywords)
+
+    def recognize_stream(
+        self,
+        audio_stream_manager,
+        silence_timeout_sec: float = 5.0,
+        stop_waiting: Callable[[], bool] = lambda: False,
+        abort: Callable[[], bool] = lambda: False,
+    ) -> Tuple[str, bool]:
+        """Listens until an utterance ends. Returns (transcript, timed_out).
+
+        Also returns ("", True) when stop_waiting() says so, unless speech has begun. The
+        caller is expected to change the vocabulary then. abort() ends it in any case, even
+        in the middle of speech, and what was said is dropped.
+
+        Uses the grammar first; if that yields nothing usable, the same audio is
+        retried once with open vocabulary.
+        """
+        rec = self._get_recognizer()
+        start_time = time.monotonic()
+        last_speech_time = None
         captured_frames = []
 
         while True:
             now = time.monotonic()
 
-            # Timeout check before speech begins
-            if not has_started_speaking and (now - start_time > silence_timeout_sec):
+            if abort():
+                rec.FinalResult()  # otherwise the next utterance begins with this audio
+                return "", True
+            if last_speech_time is None and now - start_time > silence_timeout_sec:
                 logger.info("Speech recognition timed out (initial silence).")
                 return "", True
-
-            # Timeout check after speech has paused (utterance end detection)
-            if has_started_speaking and last_speech_time and (now - last_speech_time > 1.2):
-                logger.debug("Speech pause detected, finalizing utterance.")
+            if last_speech_time is None and stop_waiting():
+                audio_stream_manager.put_back(captured_frames[-self.PUT_BACK_FRAMES:])
+                return "", True
+            if last_speech_time is not None and now - last_speech_time > self.END_SILENCE_SEC:
                 break
-
-            # Absolute max safety timeout: 15 seconds
-            if now - start_time > 15.0:
+            if now - start_time > self.MAX_UTTERANCE_SEC:
                 break
 
             frame = audio_stream_manager.get_frame(timeout=0.05)
             if not frame:
                 continue
-
             captured_frames.append(frame)
 
             if rec.AcceptWaveform(frame):
-                res = json.loads(rec.Result())
-                raw_text = res.get("text", "").strip()
-                # BUG-01: strip [unk] tokens before returning
-                text = _strip_unk(raw_text)
-                if raw_text:
-                    logger.info(f"Grammar STT result (finalized): '{raw_text}' -> cleaned: '{text}'")
+                text = _clean_text(rec.Result())
                 if text:
                     return text, False
-            else:
-                partial = json.loads(rec.PartialResult())
-                partial_text = partial.get("partial", "").strip()
-                if partial_text:
-                    if not has_started_speaking:
-                        has_started_speaking = True
-                        logger.debug(f"Speech detected: '{partial_text}'")
-                    last_speech_time = now
+            elif json.loads(rec.PartialResult()).get("partial"):
+                last_speech_time = now
 
-        # Get final result from grammar recognizer
-        final_res = json.loads(rec.FinalResult())
-        raw_text = final_res.get("text", "").strip()
-        # BUG-01: strip [unk] tokens before returning
-        text = _strip_unk(raw_text)
-        if raw_text:
-            logger.info(f"Grammar STT final result: '{raw_text}' -> cleaned: '{text}'")
-        if text:
-            return text, False
-
-        # Section 5 fallback: "If grammar recognition returns nothing usable,
-        # retry once in open-vocabulary mode, then fuzzy match the result."
-        if captured_frames:
-            logger.info("Grammar recognition returned empty. Retrying with open-vocabulary recognizer...")
-            open_rec = self._create_recognizer(use_grammar=False)
-            if open_rec:
-                for f in captured_frames:
-                    if open_rec.AcceptWaveform(f):
-                        pass
-                open_res = json.loads(open_rec.FinalResult())
-                open_text = _strip_unk(open_res.get("text", "").strip())
-                if open_text:
-                    logger.info(f"Open-vocabulary STT result: '{open_text}'")
-                    return open_text, False
-
-        return "", False
-
+        text = _clean_text(rec.FinalResult())
+        if not text and captured_frames:
+            logger.info("Grammar recognition returned nothing. Retrying with open vocabulary...")
+            open_rec = self._get_recognizer(use_grammar=False)
+            for frame in captured_frames:
+                open_rec.AcceptWaveform(frame)
+            text = _clean_text(open_rec.FinalResult())
+        return text, False

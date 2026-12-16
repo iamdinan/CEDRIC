@@ -3,7 +3,7 @@
 from pathlib import Path
 import pytest
 from cedric.core.registry import CommandRegistry
-from cedric.core.router import RuleRouter, RouterContext
+from cedric.core.router import RuleRouter
 
 COMMANDS_FILE = Path(__file__).resolve().parent.parent / "cedric" / "config" / "commands.yaml"
 
@@ -36,6 +36,19 @@ def test_high_confidence_matches(router):
         assert res.confidence >= 85.0
 
 
+@pytest.mark.parametrize("name", ["dog", "car", "water", "book", "house", "music", "camera", "notes", "word", "chrome"])
+def test_unknown_names_are_not_guessed(router, name):
+    assert router.route(f"open {name}").status == "no_match"
+
+
+def test_every_name_and_alias_matches(router):
+    for cmd in CommandRegistry(str(COMMANDS_FILE)).all_commands():
+        for name in (cmd.name, *cmd.aliases):
+            for phrase in (name, f"open {name}", f"launch {name}"):
+                res = router.route(phrase)
+                assert (res.status, res.command.id) == ("matched", cmd.id), phrase
+
+
 def test_meta_commands(router):
     meta_cases = [
         ("cancel", "cancel"),
@@ -45,6 +58,9 @@ def test_meta_commands(router):
         ("stop listening", "stop_listening"),
         ("what can you do", "what_can_you_do"),
         ("help", "what_can_you_do"),
+        ("quit", "quit"),
+        ("close cedric", "quit"),
+        ("shut down", "quit"),
     ]
     for text, expected_meta in meta_cases:
         res = router.route(text)
@@ -64,10 +80,20 @@ def test_no_match(router):
         assert res.confidence < 85.0
 
 
-def test_router_context():
-    context = RouterContext()
-    context.update(action="youtube", utterance="open youtube", reply="Opening YouTube.")
-    assert context.last_action == "youtube"
-    assert context.last_utterance == "open youtube"
-    assert context.last_reply == "Opening YouTube."
+@pytest.mark.parametrize("text", ["go", "to", "go to", "show", "do", "that", "you", "list", "open help", "mute spotify"])
+def test_stray_words_are_not_meta_commands(router, text):
+    assert router.route(text).status != "meta"
 
+
+def test_help_inside_sentence_does_not_list_commands(router):
+    assert router.route("help me open youtube").meta_action is None
+
+
+def test_stop_cancels_instead_of_sleeping(router):
+    assert router.route("stop").meta_action == "cancel"
+
+
+def test_every_listed_meta_phrase_still_works(router):
+    for meta_id, phrases in RuleRouter.META_COMMANDS.items():
+        for phrase in phrases:
+            assert router.route(phrase).meta_action == meta_id, phrase

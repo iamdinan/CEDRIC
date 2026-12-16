@@ -1,243 +1,155 @@
-"""Action execution and application resolution for Cedric."""
+"""Launches commands: finds executables, focuses running apps, opens URLs and URIs."""
 
+import logging
 import os
 import shutil
 import subprocess
 import webbrowser
-import logging
 import winreg
-from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Dict, Iterator, Optional
 
-try:
-    import win32gui
-    import win32con
-    import win32process
-    HAS_WIN32 = True
-except ImportError:
-    HAS_WIN32 = False
+import psutil
+import win32com.client
+import win32con
+import win32gui
+import win32process
+
+from cedric.core.priority import normal_priority
+from cedric.core.registry import CommandEntry
 
 logger = logging.getLogger("cedric.actions")
 
 
-def resolve_chrome_path(custom_path: Optional[str] = None) -> Optional[str]:
-    """Finds Google Chrome executable path."""
-    if custom_path and os.path.isfile(custom_path):
-        return custom_path
-
-    # Registry check: App Paths
-    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        try:
-            with winreg.OpenKey(root, r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as k:
-                val, _ = winreg.QueryValueEx(k, "")
-                if val and os.path.isfile(val):
-                    return val
-        except OSError:
-            pass
-
-    # shutil.which
-    which_path = shutil.which("chrome")
-    if which_path and os.path.isfile(which_path):
-        return which_path
-
-    # Standard default paths
-    candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-    ]
-    for c in candidates:
-        if os.path.isfile(c):
-            return c
-
-    return None
+def _squash(name: str) -> str:
+    return name.lower().replace(" ", "").replace("_", "")
 
 
-def resolve_lnk_target(lnk_path: str) -> Optional[str]:
-    """Resolves target path from a Windows .lnk file using PowerShell or COM."""
-    if not os.path.isfile(lnk_path):
-        return None
+def _resolve_lnk_target(lnk_path: str) -> str:
+    """Returns the target of a .lnk shortcut, or an empty string."""
     try:
-        cmd = [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            f"$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk_path}'); Write-Output $s.TargetPath"
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
-        target = res.stdout.strip()
-        if target and os.path.exists(target):
-            return target
+        return win32com.client.Dispatch("WScript.Shell").CreateShortcut(lnk_path).TargetPath
     except Exception as e:
         logger.debug(f"Failed to resolve shortcut {lnk_path}: {e}")
-    return None
+        return ""
 
 
-def resolve_exe_path(app_name: str, configured_paths: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """Resolves executable path for an application in order:
-    1. settings.yaml configured path
-    2. shutil.which
-    3. registry App Paths
-    4. Start Menu .lnk shortcuts
-    5. shell:AppsFolder / Common locations
-    """
-    app_key = app_name.lower().replace(" ", "").replace("_", "")
-    
-    # 1. Configured paths
-    if configured_paths:
-        for k, v in configured_paths.items():
-            norm_k = k.lower().replace(" ", "").replace("_", "")
-            if norm_k == app_key or app_key in norm_k:
-                if v and os.path.isfile(os.path.expandvars(v)):
-                    return os.path.expandvars(v)
+def _files_under(folder: str, extension: str) -> Iterator[str]:
+    for root, _, files in os.walk(os.path.expandvars(folder)):
+        for f in files:
+            if f.lower().endswith(extension):
+                yield os.path.join(root, f)
 
-    # 2. shutil.which
-    candidate = shutil.which(app_name)
-    if candidate and os.path.isfile(candidate):
-        return candidate
-    candidate = shutil.which(f"{app_name}.exe")
-    if candidate and os.path.isfile(candidate):
-        return candidate
+
+def _candidate_paths(app_name: str, configured_paths: Dict[str, str]) -> Iterator[str]:
+    """Yields possible locations of an application, most reliable first."""
+    app_key = _squash(app_name)
+
+    # 1. settings.yaml
+    for key, path in configured_paths.items():
+        if app_key in _squash(key):
+            yield os.path.expandvars(path or "")
+
+    # 2. PATH
+    yield shutil.which(app_name) or ""
+    yield shutil.which(f"{app_name}.exe") or ""
 
     # 3. Registry App Paths
     for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-        for name in [f"{app_name}.exe", f"{app_key}.exe", app_name]:
+        for name in (f"{app_name}.exe", f"{app_key}.exe", app_name):
             try:
-                with winreg.OpenKey(root, rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}") as k:
-                    val, _ = winreg.QueryValueEx(k, "")
-                    if val and os.path.isfile(os.path.expandvars(val)):
-                        return os.path.expandvars(val)
+                with winreg.OpenKey(root, rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{name}") as key:
+                    path = winreg.QueryValueEx(key, "")[0]
             except OSError:
-                pass
+                continue
+            yield os.path.expandvars(path or "")
 
-    # 4. Start Menu shortcuts (.lnk)
-    start_menu_dirs = [
-        os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
-        os.path.expandvars(r"%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs"),
-    ]
-    for d in start_menu_dirs:
-        if not os.path.isdir(d):
-            continue
-        for root_dir, _, files in os.walk(d):
-            for f in files:
-                if f.lower().endswith(".lnk"):
-                    name_without_ext = f[:-4].lower().replace(" ", "").replace("_", "")
-                    if app_key in name_without_ext:
-                        target = resolve_lnk_target(os.path.join(root_dir, f))
-                        if target and os.path.isfile(target):
-                            return target
+    # 4. Start Menu shortcuts
+    for base in ("%APPDATA%", "%ALLUSERSPROFILE%"):
+        for lnk in _files_under(rf"{base}\Microsoft\Windows\Start Menu\Programs", ".lnk"):
+            if app_key in _squash(os.path.basename(lnk)[:-4]):
+                yield _resolve_lnk_target(lnk)
 
-    # 5. Common user AppData local programs search
-    local_programs = os.path.expandvars(r"%LOCALAPPDATA%\Programs")
-    if os.path.isdir(local_programs):
-        for root_dir, _, files in os.walk(local_programs):
-            for f in files:
-                if f.lower().endswith(".exe"):
-                    if app_key in f.lower().replace(" ", "").replace("_", ""):
-                        full_p = os.path.join(root_dir, f)
-                        if os.path.isfile(full_p):
-                            return full_p
+    # 5. Per-user installs
+    for exe in _files_under(r"%LOCALAPPDATA%\Programs", ".exe"):
+        if app_key in _squash(os.path.basename(exe)):
+            yield exe
 
-    return None
+
+def resolve_exe_path(app_name: str, configured_paths: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Returns the first existing executable found for an application, or None."""
+    return next((p for p in _candidate_paths(app_name, configured_paths or {}) if os.path.isfile(p)), None)
 
 
 def focus_window_by_process_name(process_name: str) -> bool:
     """Attempts to find and focus a window belonging to the named process."""
-    if not HAS_WIN32:
-        return False
+    matches = []
 
-    target_hwnds = []
-
-    def enum_cb(hwnd, _):
-        if win32gui.IsWindowVisible(hwnd):
-            title = win32gui.GetWindowText(hwnd)
-            if title:
-                _, pid = win32process.GetWindowThreadProcessId(hwnd)
-                try:
-                    import psutil
-                    proc = psutil.Process(pid)
-                    if process_name.lower() in proc.name().lower():
-                        target_hwnds.append(hwnd)
-                except Exception:
-                    pass
+    def check_window(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd):
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            try:
+                if process_name.lower() in psutil.Process(pid).name().lower():
+                    matches.append(hwnd)
+            except (psutil.Error, ValueError):
+                pass
 
     try:
-        win32gui.EnumWindows(enum_cb, None)
-        if target_hwnds:
-            hwnd = target_hwnds[0]
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            win32gui.SetForegroundWindow(hwnd)
-            logger.info(f"Focused existing window for {process_name} (hwnd={hwnd})")
+        win32gui.EnumWindows(check_window, None)
+        if matches:
+            win32gui.ShowWindow(matches[0], win32con.SW_RESTORE)
+            win32gui.SetForegroundWindow(matches[0])
+            logger.info(f"Focused existing window for {process_name} (hwnd={matches[0]})")
             return True
     except Exception as e:
         logger.debug(f"Window focus attempt failed: {e}")
     return False
 
 
-def execute_action(action_spec: Dict[str, Any], configured_paths: Optional[Dict[str, str]] = None) -> bool:
-    """Executes a command action based on its type: url, exe, uri, shell, special."""
-    action_type = action_spec.get("type", "").lower()
-    target = action_spec.get("target", "")
-    name = action_spec.get("name", target)
+def _launch_exe(app_name: str, configured_paths: Dict[str, str]) -> bool:
+    path = resolve_exe_path(app_name, configured_paths)
+    if not path:
+        logger.error(f"Could not resolve executable path for '{app_name}'")
+        return False
+    logger.info(f"Launching executable: {path}")
+    with normal_priority():
+        subprocess.Popen([path])
+    return True
 
-    logger.info(f"Executing action: id={action_spec.get('id')}, type={action_type}, target={target}")
+
+def execute_action(cmd: CommandEntry, configured_paths: Dict[str, str]) -> bool:
+    """Runs a command of type url, exe, uri or shell. Returns False if it could not be launched."""
+    logger.info(f"Executing action: id={cmd.id}, type={cmd.type}, target={cmd.target}")
 
     try:
-        if action_type == "url":
-            browser = action_spec.get("browser", "").lower()
-            chrome_path = resolve_chrome_path(configured_paths.get("chrome") if configured_paths else None)
-            if browser == "chrome" and chrome_path:
-                # Launching chrome.exe <url> reuses existing window with a new tab
-                subprocess.Popen([chrome_path, target], shell=False)
-                return True
-            else:
-                webbrowser.open(target)
-                return True
-
-        elif action_type == "exe":
-            # Check if running and can be focused
-            exe_base = os.path.splitext(os.path.basename(target))[0]
-            if focus_window_by_process_name(exe_base):
-                return True
-
-            resolved = resolve_exe_path(target, configured_paths)
-            if not resolved:
-                logger.error(f"Could not resolve executable path for '{target}' (name: {name})")
-                return False
-
-            logger.info(f"Launching executable: {resolved}")
-            subprocess.Popen([resolved], shell=False)
+        if cmd.type == "url":
+            chrome = resolve_exe_path("chrome", configured_paths) if cmd.browser == "chrome" else None
+            with normal_priority():
+                if chrome:
+                    # chrome.exe <url> opens a new tab in the running window
+                    subprocess.Popen([chrome, cmd.target])
+                else:
+                    webbrowser.open(cmd.target)
             return True
 
-        elif action_type == "uri":
+        if cmd.type == "exe":
+            exe_base = os.path.splitext(os.path.basename(cmd.target))[0]
+            return focus_window_by_process_name(exe_base) or _launch_exe(cmd.target, configured_paths)
+
+        if cmd.type == "uri":
             try:
-                os.startfile(target)
+                with normal_priority():
+                    os.startfile(cmd.target)
                 return True
             except OSError as e:
-                logger.warning(f"Failed to start URI '{target}': {e}")
-                # Check fallback exe if provided (e.g. spotify)
-                fallback = action_spec.get("fallback_exe")
-                if fallback:
-                    logger.info(f"Attempting fallback executable for URI: {fallback}")
-                    resolved = resolve_exe_path(fallback, configured_paths)
-                    if resolved:
-                        subprocess.Popen([resolved], shell=False)
-                        return True
-                return False
+                logger.warning(f"Failed to start URI '{cmd.target}': {e}")
+                return bool(cmd.fallback_exe) and _launch_exe(cmd.fallback_exe, configured_paths)
 
-        elif action_type == "shell":
-            subprocess.Popen(target, shell=True)
+        if cmd.type == "shell":
+            with normal_priority():
+                subprocess.Popen(cmd.target, shell=True)
             return True
 
-        elif action_type == "special":
-            # Special actions handled by the caller/orchestrator
-            return True
-
-        else:
-            logger.error(f"Unknown action type: {action_type}")
-            return False
-
+        logger.error(f"Unknown action type: {cmd.type}")
     except Exception as e:
-        logger.error(f"Error executing action {name}: {e}", exc_info=True)
-        return False
-
+        logger.error(f"Error executing action {cmd.name}: {e}", exc_info=True)
+    return False
