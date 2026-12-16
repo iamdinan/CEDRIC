@@ -195,7 +195,8 @@ class VoskSTT:
                 if text:
                     return text, False
             elif json.loads(rec.PartialResult()).get("partial"):
-                last_speech_time = now
+                # Not "now": restarting a crashed worker takes time, which is not silence
+                last_speech_time = time.monotonic()
 
         text = _clean_text(rec.FinalResult())
         if not text and captured_frames:
