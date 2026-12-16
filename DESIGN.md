@@ -4,39 +4,46 @@
 
 ```
 IDLE ── wake word or hotkey ──> LISTENING ── utterance ──> router
+IDLE ── "Cedric, open ..." in one breath ────────────────> router
   matched (score >= 85)   speak the reply, launch        -> IDLE
   unsure  (65 to 85)      "Did you mean X?"              -> AWAITING_CONFIRMATION
   no match                "Sorry, I didn't get that."    -> IDLE
   "open file explorer"                                   -> EXPLORER_NAV
+  "quit"                  "Do you want me to quit?"      -> AWAITING_CONFIRMATION
 ```
 
 | File | Role |
 |---|---|
-| `cedric/main.py` | State machine, startup, error recovery |
+| `cedric/main.py` | State machine, startup, error recovery, single instance check |
 | `cedric/core/wakeword.py` | Wake word and hotkey |
 | `cedric/core/audio.py`, `stt.py`, `tts.py` | Microphone, speech recognition (Vosk), speech (SAPI5) |
+| `cedric/core/isolated.py` | Speech recognition in a separate process, for File Explorer mode |
 | `cedric/core/router.py`, `registry.py` | Matches text to the commands in `commands.yaml` |
-| `cedric/core/actions.py` | Launches apps and URLs |
+| `cedric/core/actions.py`, `priority.py` | Launches apps and URLs; process priority |
 | `cedric/modes/explorer_nav.py` | File Explorer mode |
 
 ## Decisions worth keeping
 
 - **Restricted vocabulary first.** Vosk only listens for known phrases, rebuilt for every folder in Explorer mode. If that yields nothing, the same audio is retried with open vocabulary.
-- **Recognizers are reused.** Creating a Vosk recognizer with a vocabulary sometimes crashes the process (after 11 to 270 of them in stress tests), and Python cannot catch it.
+- **Changing vocabularies run in a worker process.** Giving Vosk one new vocabulary after another corrupts its memory. The process then dies while creating a recognizer or while decoding, after anywhere from 1 to 500 vocabularies in stress tests, and Python cannot catch it. `SetGrammar`, never freeing recognizers and leaving out unknown words do not help. So Explorer mode uses `IsolatedRecognizer`: when its worker dies, a new one starts and the current utterance is replayed. In a test with 1000 vocabularies the worker died 19 times, every utterance still got an answer, and 98.8% were transcribed correctly.
+- **Cedric's own process creates only three recognizers** (commands, open vocabulary, wake word) and reuses them, which never crashed in tests. Do not call `set_grammar` with varying phrases without `isolated=True`.
+- **The wake word grammar contains decoys** such as "said" and "Patrick". Without them Vosk has nothing closer to choose and hears "Cedric" in anything similar.
+- **The last 1.5 seconds before the wake word fires are kept** and decoded again with the command vocabulary, because the wake word is only recognized after the next word has begun. If no command follows within `grace_sec`, Cedric replies as usual.
 - **SAPI5 directly, not pyttsx3.** pyttsx3 2.99 goes silent after the first utterance.
-- **Whole-phrase scoring.** Built-in commands use `fuzz.ratio`; token-based scores let a stray "go" trigger "go to sleep".
+- **Whole-phrase scoring.** Built-in commands use `fuzz.ratio`; token-based scores let a stray "go" trigger "go to sleep". Names are compared without "open", which otherwise makes "open dog" resemble "open code".
 - **The microphone is paused while Cedric speaks**, so it does not hear itself.
-- **Programs are never run without a "yes"** in Explorer mode.
+- **Programs are never run without a "yes"** in Explorer mode, and Cedric does not quit without one.
+- **Launches go through `normal_priority()`**, because programs inherit Cedric's below-normal priority.
+- **A silent stream means a lost microphone.** PortAudio reports no error, but a working stream delivers audio even in a quiet room. PortAudio has to be restarted to see new devices.
 
 ## Known limitations
 
-- Every new folder in Explorer mode needs a new recognizer, so a long session can still crash.
-- Anything said during the wake reply is lost.
-- Short unknown names ("open dog") often lead to a wrong "Did you mean ...?".
-- Similar sounds ("said rick") can trigger the wake word.
-- In Explorer mode, any name containing "done", "exit", "quit" or "cedric" leaves the mode, shortcuts match parts of words, and "cancel" while choosing also leaves it.
-- Apps inherit Cedric's below-normal priority.
-- A lost microphone is not reconnected, a second running copy is not prevented, and there is no voice command to quit.
+- File Explorer mode loads a second copy of the speech model, about 170 MB of RAM until you leave it. After a worker crash the current command takes up to about 1.5 seconds longer.
+- Anything said while the wake reply is being spoken is lost. Say the command in one breath with "Cedric", or set `spoken_reply: false`.
+- Words that nearly rhyme with "Cedric" ("seed trick", "theatric") can still trigger the wake word. In tests with the two Windows voices, phrases chosen to sound similar triggered it 15% of the time, down from 39%. Other voices and accents were not measured.
+- Names that sound or look like a command ("open male", "open maps") still lead to "Did you mean Gmail?".
+- In Explorer mode, a bare "done", "exit", "quit" or "cedric" always leaves the mode. Say "open done" for a file with that name.
+- A lost microphone is noticed after 3 seconds and reported only in the log. Switching to another default microphone while the old one still works needs a restart.
 
 ## Planned: LLM fallback
 

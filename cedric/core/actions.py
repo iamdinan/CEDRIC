@@ -14,6 +14,7 @@ import win32con
 import win32gui
 import win32process
 
+from cedric.core.priority import normal_priority
 from cedric.core.registry import CommandEntry
 
 logger = logging.getLogger("cedric.actions")
@@ -110,7 +111,8 @@ def _launch_exe(app_name: str, configured_paths: Dict[str, str]) -> bool:
         logger.error(f"Could not resolve executable path for '{app_name}'")
         return False
     logger.info(f"Launching executable: {path}")
-    subprocess.Popen([path])
+    with normal_priority():
+        subprocess.Popen([path])
     return True
 
 
@@ -121,11 +123,12 @@ def execute_action(cmd: CommandEntry, configured_paths: Dict[str, str]) -> bool:
     try:
         if cmd.type == "url":
             chrome = resolve_exe_path("chrome", configured_paths) if cmd.browser == "chrome" else None
-            if chrome:
-                # chrome.exe <url> opens a new tab in the running window
-                subprocess.Popen([chrome, cmd.target])
-            else:
-                webbrowser.open(cmd.target)
+            with normal_priority():
+                if chrome:
+                    # chrome.exe <url> opens a new tab in the running window
+                    subprocess.Popen([chrome, cmd.target])
+                else:
+                    webbrowser.open(cmd.target)
             return True
 
         if cmd.type == "exe":
@@ -134,14 +137,16 @@ def execute_action(cmd: CommandEntry, configured_paths: Dict[str, str]) -> bool:
 
         if cmd.type == "uri":
             try:
-                os.startfile(cmd.target)
+                with normal_priority():
+                    os.startfile(cmd.target)
                 return True
             except OSError as e:
                 logger.warning(f"Failed to start URI '{cmd.target}': {e}")
                 return bool(cmd.fallback_exe) and _launch_exe(cmd.fallback_exe, configured_paths)
 
         if cmd.type == "shell":
-            subprocess.Popen(cmd.target, shell=True)
+            with normal_priority():
+                subprocess.Popen(cmd.target, shell=True)
             return True
 
         logger.error(f"Unknown action type: {cmd.type}")

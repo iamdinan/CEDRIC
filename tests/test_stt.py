@@ -1,4 +1,30 @@
-"""Tests for recognizer reuse in VoskSTT."""
+"""Tests for recognizer reuse, the crash-proof worker and one-breath commands."""
+
+import pytest
+import win32com.client
+
+
+def synthesize(text):
+    """Returns speech from the Windows voice as frames, followed by silence."""
+    voice = win32com.client.Dispatch("SAPI.SpVoice")
+    stream = win32com.client.Dispatch("SAPI.SpMemoryStream")
+    stream.Format.Type = 18  # 16 kHz, 16-bit, mono
+    voice.AudioOutputStream = stream
+    voice.Speak(text)
+    audio = bytes(stream.GetData()) + bytes(32000 * 2)
+    return [audio[i:i + 1024] for i in range(0, len(audio), 1024)]
+
+
+class FakeMic:
+    def __init__(self, frames, on_frame=lambda index: None):
+        self.frames = list(frames)
+        self.on_frame = on_frame
+        self.index = 0
+
+    def get_frame(self, timeout=0.1):
+        self.on_frame(self.index)
+        self.index += 1
+        return self.frames.pop(0) if self.frames else None
 
 
 def test_recognizer_is_reused(stt):
@@ -15,9 +41,52 @@ def test_recognizer_is_reused(stt):
     assert stt._get_recognizer(use_grammar=False) is stt._get_recognizer(use_grammar=False)
 
 
-def test_recognizer_cache_is_bounded(stt, monkeypatch):
-    monkeypatch.setattr(stt, "MAX_CACHED_RECOGNIZERS", 2)
-    for phrase in ("one", "two", "three"):
-        stt.set_grammar([phrase + " folder"])
-        stt._get_recognizer()
-    assert len(stt._recognizers) == 2
+@pytest.fixture
+def folder_grammar(stt):
+    stt.set_grammar(["final report", "open final report", "holiday photos"], isolated=True)
+    yield
+    stt.set_grammar(["yes"])
+
+
+def test_changing_vocabularies_use_the_worker(stt, folder_grammar):
+    before = len(stt._recognizers)
+    text, _ = stt.recognize_stream(FakeMic(synthesize("open final report")))
+    assert text == "open final report"
+    assert len(stt._recognizers) == before
+
+    process = stt._isolated._process
+    assert process.poll() is None
+    stt.set_grammar(["yes"])  # leaving Explorer mode ends the worker
+    assert process.wait(timeout=5) is not None
+
+
+def test_worker_crash_in_mid_utterance_is_survived(stt, folder_grammar):
+    killed = []
+
+    def kill_once(index):
+        if index == 20:
+            killed.append(stt._isolated._process)
+            killed[0].kill()
+
+    text, _ = stt.recognize_stream(FakeMic(synthesize("open final report"), kill_once))
+    assert killed
+    assert text == "open final report"
+
+
+def test_worker_that_keeps_crashing_gives_up(stt, folder_grammar, monkeypatch):
+    stt._isolated.close()
+    monkeypatch.setattr(stt._isolated, "_args", [stt._isolated._args[0], "-c", ""])
+    with pytest.raises(RuntimeError):
+        stt._isolated.Reset()
+
+
+@pytest.mark.parametrize("said, expected", [
+    ("Cedric, open youtube", "open youtube"),
+    ("Cedric", ""),
+    ("open youtube", ""),  # without the wake word it is not a command
+])
+def test_command_in_one_breath_with_the_wake_word(stt, said, expected):
+    stt.set_grammar(["open youtube", "youtube", "cedric", "cedrick"])
+    frames = synthesize(said)
+    text = stt.recognize_after_wake_word(FakeMic(frames[20:]), frames[:20], {"cedric", "cedrick"}, grace_sec=0.6)
+    assert text == expected

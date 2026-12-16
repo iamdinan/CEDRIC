@@ -3,11 +3,12 @@
 import json
 import logging
 import time
-from collections import OrderedDict
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Sequence, Tuple
 
 from vosk import KaldiRecognizer, Model, SetLogLevel
+
+from cedric.core.isolated import IsolatedRecognizer
 
 logger = logging.getLogger("cedric.stt")
 
@@ -20,15 +21,21 @@ def _clean_text(result_json: str) -> str:
     raw = json.loads(result_json).get("text", "")
     if raw:
         logger.info(f"Heard: '{raw}'")
-    return " ".join(raw.replace("[unk]", " ").split())
+    return _strip_unknown(raw)
+
+
+def _strip_unknown(text: str) -> str:
+    return " ".join(text.replace("[unk]", " ").split())
+
+
+def _after_keyword(words: List[str], keywords: AbstractSet[str]) -> str:
+    """Returns what follows the last keyword, or an empty string if there is none."""
+    last = max((i for i, word in enumerate(words) if word in keywords), default=len(words))
+    return " ".join(words[last + 1:])
 
 
 class VoskSTT:
     """Vosk speech recognition."""
-
-    # Creating KaldiRecognizers repeatedly eventually crashes the whole process inside
-    # libvosk (an access violation Python cannot catch), so they are kept and reused.
-    MAX_CACHED_RECOGNIZERS = 8
 
     # Seconds of silence that end an utterance, and the longest utterance allowed
     END_SILENCE_SEC = 1.2
@@ -45,7 +52,10 @@ class VoskSTT:
     def __init__(self, model_path: Optional[str] = None, model_name: str = DEFAULT_MODEL, sample_rate: int = 16000):
         self.sample_rate = sample_rate
         self._grammar_json: Optional[str] = None  # None = open vocabulary
-        self._recognizers: "OrderedDict[Optional[str], Any]" = OrderedDict()
+        # Recognizers in this process are kept and reused, because creating many of them
+        # crashes libvosk. Vocabularies that keep changing belong in the isolated one.
+        self._recognizers: Dict[Optional[str], Any] = {}
+        self._use_isolated = False
 
         SetLogLevel(-1)  # suppress noisy Vosk C++ logs
         path = Path(model_path) if model_path else MODELS_DIR / model_name
@@ -55,30 +65,74 @@ class VoskSTT:
         else:
             logger.info(f"Vosk model not found at {path}. Looking up '{model_name}' (may download it)...")
             self.model = Model(model_name=model_name)
+        self._isolated = IsolatedRecognizer(str(path.resolve()) if path.is_dir() else model_name, sample_rate)
 
-    def set_grammar(self, phrases: List[str]) -> None:
-        """Restricts recognition to these phrases and their words. An empty list means open vocabulary."""
+    def set_grammar(self, phrases: List[str], isolated: bool = False) -> None:
+        """Restricts recognition to these phrases and their words. An empty list means open vocabulary.
+
+        Use isolated=True for vocabularies that keep changing. Its worker process runs until
+        the next call without it.
+        """
         cleaned = {p.strip().lower() for p in phrases} - {""}
-        if not cleaned:
-            self._grammar_json = None
-            return
         words = {w for p in cleaned for w in p.split()}
-        self._grammar_json = json.dumps(sorted(cleaned | words | set(self.CONTROL_WORDS)))
+        self._grammar_json = json.dumps(sorted(cleaned | words | set(self.CONTROL_WORDS))) if cleaned else None
+        self._use_isolated = isolated and bool(cleaned)
+        if self._use_isolated:
+            self._isolated.set_grammar(self._grammar_json)
+        elif not isolated:
+            self._isolated.close()
+
+    def close(self) -> None:
+        self._isolated.close()
 
     def _get_recognizer(self, use_grammar: bool = True) -> Any:
         """Returns a clean recognizer for the active grammar, reusing an earlier one if possible."""
-        key = self._grammar_json if use_grammar else None
-        rec = self._recognizers.get(key)
-        if rec is not None:
-            self._recognizers.move_to_end(key)
-            rec.Reset()
-            return rec
-
-        rec = KaldiRecognizer(self.model, self.sample_rate, *([key] if key else []))
-        self._recognizers[key] = rec
-        while len(self._recognizers) > self.MAX_CACHED_RECOGNIZERS:
-            self._recognizers.popitem(last=False)
+        if use_grammar and self._use_isolated:
+            rec = self._isolated
+        else:
+            key = self._grammar_json if use_grammar else None
+            if key not in self._recognizers:
+                self._recognizers[key] = KaldiRecognizer(self.model, self.sample_rate, *([key] if key else []))
+            rec = self._recognizers[key]
+        rec.Reset()
         return rec
+
+    def recognize_after_wake_word(
+        self, audio_stream_manager, lead_in: Sequence[bytes], keywords: AbstractSet[str], grace_sec: float
+    ) -> str:
+        """Returns a command said in one breath with the wake word ("Cedric, open GitHub").
+
+        lead_in is the audio up to now, wake word included. Returns an empty string if no
+        command starts within grace_sec. The keywords must be part of the grammar.
+        """
+        rec = self._get_recognizer()
+        waiting = list(lead_in)
+        start_time = time.monotonic()
+        last_speech_time = None
+        heard: List[str] = []
+
+        while True:
+            now = time.monotonic()
+            if last_speech_time is None and not waiting and now - start_time > grace_sec:
+                return ""
+            if last_speech_time is not None and now - last_speech_time > self.END_SILENCE_SEC:
+                break
+            if now - start_time > self.MAX_UTTERANCE_SEC:
+                break
+
+            frame = waiting.pop(0) if waiting else audio_stream_manager.get_frame(timeout=0.05)
+            if not frame:
+                continue
+            if rec.AcceptWaveform(frame):
+                heard += _clean_text(rec.Result()).split()
+                if _after_keyword(heard, keywords):
+                    return _after_keyword(heard, keywords)
+            else:
+                partial = _strip_unknown(json.loads(rec.PartialResult()).get("partial", "")).split()
+                if _after_keyword(heard + partial, keywords):
+                    last_speech_time = now
+
+        return _after_keyword(heard + _clean_text(rec.FinalResult()).split(), keywords)
 
     def recognize_stream(self, audio_stream_manager, silence_timeout_sec: float = 5.0) -> Tuple[str, bool]:
         """Listens until an utterance ends. Returns (transcript, timed_out).

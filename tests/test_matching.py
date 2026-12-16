@@ -36,6 +36,19 @@ def test_high_confidence_matches(router):
         assert res.confidence >= 85.0
 
 
+@pytest.mark.parametrize("name", ["dog", "car", "water", "book", "house", "music", "camera", "notes", "word", "chrome"])
+def test_unknown_names_are_not_guessed(router, name):
+    assert router.route(f"open {name}").status == "no_match"
+
+
+def test_every_name_and_alias_matches(router):
+    for cmd in CommandRegistry(str(COMMANDS_FILE)).all_commands():
+        for name in (cmd.name, *cmd.aliases):
+            for phrase in (name, f"open {name}", f"launch {name}"):
+                res = router.route(phrase)
+                assert (res.status, res.command.id) == ("matched", cmd.id), phrase
+
+
 def test_meta_commands(router):
     meta_cases = [
         ("cancel", "cancel"),
@@ -45,6 +58,9 @@ def test_meta_commands(router):
         ("stop listening", "stop_listening"),
         ("what can you do", "what_can_you_do"),
         ("help", "what_can_you_do"),
+        ("quit", "quit"),
+        ("close cedric", "quit"),
+        ("shut down", "quit"),
     ]
     for text, expected_meta in meta_cases:
         res = router.route(text)

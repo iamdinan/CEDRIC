@@ -9,6 +9,9 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import win32api
+import win32event
+import winerror
 import yaml
 
 from cedric.core.actions import execute_action, resolve_exe_path
@@ -67,6 +70,9 @@ class CedricAssistant:
     YES_ANSWERS = {"yes", "yeah", "yep", "sure", "correct", "do it", "open"}
     NO_ANSWERS = {"no", "nope", "cancel", "never mind", "wrong"}
 
+    # Not in commands.yaml, but confirmed and run like the commands there
+    QUIT_COMMAND = CommandEntry("quit", type="quit", reply="Goodbye.")
+
     # Apps whose paths are discovered at startup: settings.yaml key -> executable name
     APPS = {
         "vscode": "code",
@@ -116,10 +122,13 @@ class CedricAssistant:
             model_name=stt_cfg.get("model_name", DEFAULT_MODEL),
             sample_rate=sample_rate,
         )
-        self._use_command_grammar()
 
-        self.keyword = self._section("wakeword").get("keyword", "Cedric")
+        wakeword_cfg = self._section("wakeword")
+        self.keyword = wakeword_cfg.get("keyword", "Cedric")
+        self.spoken_reply = wakeword_cfg.get("spoken_reply", True)
+        self.wake_grace = wakeword_cfg.get("grace_sec", 0.6)
         self.wakeword_engine = VoskWakeWordEngine(self.stt.model, self.keyword, sample_rate)
+        self._use_command_grammar()
 
         self.hotkey = self.settings.get("hotkey", "ctrl+alt+space")
         self.ptt_trigger = PushToTalkTrigger(self.hotkey, on_trigger=self._on_hotkey)
@@ -185,9 +194,10 @@ class CedricAssistant:
             self._save_settings()
 
     def _use_command_grammar(self) -> None:
-        """Restricts speech recognition to the commands in the registry and the built-in ones."""
+        """Restricts speech recognition to the commands in the registry and the built-in ones,
+        plus the wake word, for commands said in one breath with it."""
         built_in = [p for phrases in RuleRouter.META_COMMANDS.values() for p in phrases]
-        self.stt.set_grammar(self.registry.get_all_spoken_phrases() + built_in)
+        self.stt.set_grammar(self.registry.get_all_spoken_phrases() + built_in + sorted(self.wakeword_engine.keywords))
 
     # --- Main loop ---
 
@@ -196,7 +206,7 @@ class CedricAssistant:
         logger.info("Starting Cedric Voice Task Assistant...")
         self.ptt_trigger.start()
         if not self.audio_manager.start():
-            logger.error("Failed to start audio stream. Cedric cannot hear anything without a microphone.")
+            logger.error("No microphone. Cedric cannot hear anything until one is connected.")
 
         if self.wakeword_engine.is_available:
             logger.info(f"Wake word active. Say '{self.keyword}' or press {self.hotkey} to speak.")
@@ -218,6 +228,7 @@ class CedricAssistant:
         self.audio_manager.stop()
         self.ptt_trigger.stop()
         self.wakeword_engine.close()
+        self.stt.close()
         logger.info("Cedric stopped.")
 
     def _run_guarded_step(self) -> None:
@@ -275,13 +286,26 @@ class CedricAssistant:
             time.sleep(0.05)
         else:
             frame = self.audio_manager.get_frame(timeout=0.02)
-            if frame and self.wakeword_engine.process_frame(frame):
+            if frame and self.wakeword_engine.process_frame(frame) and not self._handle_one_breath_command():
                 self._start_listening()
+
+    def _handle_one_breath_command(self) -> bool:
+        """Runs a command that directly follows the wake word ("Cedric, open GitHub").
+        Returns False if there is none, or if it was not understood."""
+        text = self.stt.recognize_after_wake_word(
+            self.audio_manager, self.wakeword_engine.take_recent_audio(), self.wakeword_engine.keywords, self.wake_grace
+        )
+        if not text or self.router.route(text).status == "no_match":
+            return False
+        self._route_utterance(text)
+        return True
 
     def _start_listening(self) -> None:
         logger.info("Transitioning to LISTENING state.")
         self.state = self.STATE_LISTENING
         play_wake_beep(async_play=False)
+        if not self.spoken_reply:
+            return
         self._last_wake_reply = random.choice([r for r in self.WAKE_RESPONSES if r != self._last_wake_reply])
         self.speaker.speak(self._last_wake_reply)
 
@@ -319,6 +343,10 @@ class CedricAssistant:
             self._say("Cancelled.")
         elif meta_action == "repeat_that":
             self.speaker.speak(self.last_reply)
+        elif meta_action == "quit":
+            self.pending_command = self.QUIT_COMMAND
+            self.state = self.STATE_AWAITING_CONFIRMATION
+            self._say("Do you want me to quit?")
         elif meta_action == "stop_listening":
             self.sleep_paused = True  # before speaking, so the hotkey can already undo it
             self._say("Going to sleep. Press Control Alt Space to wake me.")
@@ -338,6 +366,8 @@ class CedricAssistant:
         if cmd.type == "special":
             self.state = self.STATE_EXPLORER_NAV
             self.explorer_nav.enter()
+        elif cmd.type == "quit":
+            self.is_running = False
         elif not execute_action(cmd, self._section("paths")):
             self._say(f"I couldn't open {cmd.name}.")
 
@@ -387,8 +417,23 @@ def _log_thread_exception(args) -> None:
         )
 
 
+def _claim_single_instance(name: str = "CedricVoiceAssistant") -> Optional[Any]:
+    """Returns a handle to keep while running, or None if another copy is running already."""
+    handle = win32event.CreateMutex(None, False, f"Local\\{name}")  # Windows frees it when the process ends
+    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+        win32api.CloseHandle(handle)
+        return None
+    return handle
+
+
 def main():
     threading.excepthook = _log_thread_exception
+    instance = _claim_single_instance()
+    if instance is None:
+        setup_logging({})
+        logger.warning("Cedric is already running. This second copy will close.")
+        return
+
     try:
         CedricAssistant().start()
     except Exception:

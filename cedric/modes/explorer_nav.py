@@ -5,11 +5,13 @@ import os
 import re
 import subprocess
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
 import win32com.client
 import yaml
 from rapidfuzz import fuzz
+
+from cedric.core.priority import normal_priority
 
 logger = logging.getLogger("cedric.modes.explorer")
 
@@ -40,6 +42,11 @@ RUNNABLE_EXTENSIONS = frozenset({
 WEAK_WORDS = frozenset({"a", "an", "the", "of", "and", "or", "to", "in", "on", "my", "open", "go"})
 
 
+def strip_words(text: str, words: AbstractSet[str]) -> str:
+    """Removes the given words, unless nothing else would be left."""
+    return " ".join(w for w in text.split() if w not in words) or text
+
+
 def is_runnable(path: str) -> bool:
     """True if opening the file would execute something rather than show a document."""
     # Windows ignores trailing dots and spaces in file names.
@@ -60,9 +67,18 @@ def is_confident_match(query: str, normalized_name: str) -> bool:
 class ExplorerNavMode:
     """Handles voice commands while File Explorer navigation is active."""
 
-    # Phrases that leave the mode, and words that do so anywhere in the utterance
+    # Phrases that leave the mode. The keywords also do so inside a longer utterance,
+    # unless it names something in the folder ("open done list").
     EXIT_PHRASES = {"stop", "close", "cancel", "close explorer", "never mind", "nevermind"}
     EXIT_KEYWORDS = {"exit", "done", "quit", "cedric"}
+
+    # Ignored in commands, shortcuts and choices: "the downloads folder", "number two please"
+    POLITE_WORDS = frozenset({"please", "now", "okay", "ok"})
+    SHORTCUT_FILLERS = POLITE_WORDS | {"the", "my", "folder"}
+    CHOICE_FILLERS = POLITE_WORDS | {"the", "number", "option", "open"}
+
+    READ_PHRASES = {"read this folder", "read folder", "read the folder"}
+    MORE_PHRASES = {"show more", "read more", "more", "next"}
 
     # Answers to "Open <file>?"
     YES_PHRASES = {"yes", "yeah", "yep", "sure", "correct", "do it", "open it", "yes please"}
@@ -130,7 +146,8 @@ class ExplorerNavMode:
             logger.warning(f"COM Explorer navigation failed: {e}")
 
         logger.info(f"Opening a new Explorer window: {folder_path}")
-        subprocess.Popen(["explorer.exe", folder_path])
+        with normal_priority():
+            subprocess.Popen(["explorer.exe", folder_path])
 
     def refresh_directory_contents(self) -> None:
         """Lists current_path and rebuilds the speech grammar from its entry names."""
@@ -162,13 +179,13 @@ class ExplorerNavMode:
 
         if len(entries) > self.max_entries:
             logger.info(f"Directory has {len(entries)} entries (> {self.max_entries}). Using open vocabulary.")
-            self.stt_engine.set_grammar([])
+            self.stt_engine.set_grammar([], isolated=True)
             return
 
         phrases = {*self.CONTROL_PHRASES, *self.aliases}
         for name in filter(None, (e["normalized"] for e in self.current_entries)):
             phrases.update((name, f"open {name}", f"go to {name}"))
-        self.stt_engine.set_grammar(list(phrases))
+        self.stt_engine.set_grammar(list(phrases), isolated=True)
         logger.info(f"Explorer grammar updated with {len(phrases)} phrases.")
 
     def enter(self) -> None:
@@ -195,7 +212,7 @@ class ExplorerNavMode:
         return stay
 
     def _handle(self, text: str) -> bool:
-        words = text.split()
+        text = strip_words(text, self.POLITE_WORDS)
 
         # Answer to "Open <file>?": anything but a clear yes leaves it closed
         pending, self.pending_file = self.pending_file, None
@@ -206,21 +223,23 @@ class ExplorerNavMode:
             self.speaker.speak("Cancelled.")
             return True
 
-        if text in self.EXIT_PHRASES or not self.EXIT_KEYWORDS.isdisjoint(words):
-            logger.info("Leaving Explorer Nav mode (user requested)")
-            self.speaker.speak("Done.")
-            return False
-
         # Choice between several matches. Anything else is treated as a new command.
         options, self.ambiguous_options = self.ambiguous_options, []
         if options:
-            if text in ("none", "neither"):
+            if text in self.NO_PHRASES or text == "neither":
                 self.speaker.speak("Cancelled.")
                 return True
+            choice = strip_words(text, self.CHOICE_FILLERS)
             for number, option in zip(self.NUMBERS, options):
-                if number in words:
+                if choice == number:
                     self._activate_entry(option)
                     return True
+
+        target = re.sub(r"^(go to|open)\s+", "", text)
+        if self._wants_to_leave(text, target):
+            logger.info("Leaving Explorer Nav mode (user requested)")
+            self.speaker.speak("Done.")
+            return False
 
         if text in ("go back", "back"):
             if self.history:
@@ -237,29 +256,41 @@ class ExplorerNavMode:
                 self.speaker.speak("Already at top level.")
             return True
 
-        target = re.sub(r"^(go to|open)\s+", "", text)
+        if text in self.READ_PHRASES:
+            self.read_index = 0
+            self._read_next_entries()
+            return True
+        if text in self.MORE_PHRASES:
+            self._read_next_entries()
+            return True
+
+        if not self._open_shortcut(target):
+            self._open_by_name(target)
+        return True
+
+    def _wants_to_leave(self, text: str, target: str) -> bool:
+        if text in self.EXIT_PHRASES or text in self.EXIT_KEYWORDS:
+            return True
+        if self.EXIT_KEYWORDS.isdisjoint(text.split()):
+            return False
+        names = [e["normalized"] for e in self.current_entries]
+        return not any(is_confident_match(target, name) for name in (*names, *self.aliases))
+
+    def _open_shortcut(self, target: str) -> bool:
+        """Jumps to a drive or an entry of explorer_aliases.yaml. Returns False if none is named."""
         if target in self.DRIVES and os.path.isdir(self.DRIVES[target]):
             self._navigate_to(self.DRIVES[target])
             return True
 
+        short_target = strip_words(target, self.SHORTCUT_FILLERS)
         for alias, path in self.aliases.items():
-            if (alias in target or target in alias) and os.path.exists(path):
+            if strip_words(alias, self.SHORTCUT_FILLERS) == short_target and os.path.exists(path):
                 if os.path.isdir(path):
                     self._navigate_to(path)
                 else:
-                    self._request_open_file(path, confident=alias == target)
+                    self._request_open_file(path, confident=True)
                 return True
-
-        if "read this folder" in text or "read folder" in text:
-            self.read_index = 0
-            self._read_next_entries()
-            return True
-        if "show more" in text or "read more" in text or "next" in text:
-            self._read_next_entries()
-            return True
-
-        self._open_by_name(target)
-        return True
+        return False
 
     def _open_by_name(self, query: str) -> None:
         """Opens the entry matching the query, or asks which one if several are close."""
@@ -331,7 +362,8 @@ class ExplorerNavMode:
 
         try:
             self.speaker.speak(f"Opening {normalize_fs_name(os.path.basename(file_path))}.")
-            os.startfile(file_path)
+            with normal_priority():
+                os.startfile(file_path)
         except Exception as e:
             logger.error(f"Failed to open file {file_path}: {e}")
             self.speaker.speak("I can't open that.")

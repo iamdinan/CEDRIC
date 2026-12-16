@@ -7,6 +7,8 @@ timeouts:
   explorer_inactivity_sec: 15.0
 wakeword:
   keyword: Cedric
+  spoken_reply: true
+  grace_sec: 0.6
 audio:
   sample_rate: 16000
   frame_length: 512

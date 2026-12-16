@@ -18,7 +18,7 @@ class DummySTT:
     def __init__(self):
         self.grammar = None
 
-    def set_grammar(self, phrases):
+    def set_grammar(self, phrases, isolated=False):
         self.grammar = phrases
 
 
@@ -173,6 +173,75 @@ def test_choosing_a_program_by_number_is_confirmed(explorer_nav, opened_files):
     assert opened_files == []
     nav.handle_utterance("yes")
     assert len(opened_files) == 1
+
+
+def test_names_with_exit_words_can_be_opened(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "done list.txt").write_text("sample")
+    (tmp_path / "Cedric").mkdir()
+    nav.enter()
+
+    assert nav.handle_utterance("open done list") is True
+    assert opened_files == ["done list.txt"]
+    assert nav.handle_utterance("open cedric") is True
+    assert nav.current_path == str(tmp_path / "Cedric")
+
+
+@pytest.mark.parametrize("text", ["done", "exit", "quit", "cedric", "hey cedric", "exit file manager", "done now please", "stop"])
+def test_leaving_the_mode(explorer_nav, text):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "done list.txt").write_text("sample")
+    (tmp_path / "Cedric").mkdir()
+    nav.enter()
+    assert nav.handle_utterance(text) is False
+
+
+def test_cancel_while_choosing_stays_in_the_mode(explorer_nav):
+    nav, speaker, tmp_path = explorer_nav
+    for letter in "AB":
+        (tmp_path / f"Report_Draft_{letter}.pdf").write_text("sample")
+    nav.enter()
+    nav.handle_utterance("report draft")
+    assert nav.ambiguous_options
+    assert nav.handle_utterance("cancel") is True
+    assert nav.ambiguous_options == []
+    assert nav.handle_utterance("cancel") is False  # nothing left to cancel
+
+
+def test_choice_must_be_only_a_number(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    for name in ("Chapter A.pdf", "Chapter B.pdf", "One Pager.pdf"):
+        (tmp_path / name).write_text("sample")
+    nav.enter()
+
+    nav.handle_utterance("chapter")
+    nav.handle_utterance("one pager")
+    assert opened_files == ["One Pager.pdf"]
+
+    nav.handle_utterance("chapter")
+    second = nav.ambiguous_options[1]["name"]
+    nav.handle_utterance("number two please")
+    assert opened_files[1:] == [second]
+
+
+def test_shortcuts_match_whole_names(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    start, music = tmp_path / "start", tmp_path / "elsewhere"
+    start.mkdir()
+    music.mkdir()
+    (start / "Music Theory.pdf").write_text("sample")
+    (start / "next steps.txt").write_text("sample")
+    nav.current_path = str(start)
+    nav.aliases = {"my music": str(music)}
+    nav.enter()
+
+    nav.handle_utterance("music theory")
+    nav.handle_utterance("next steps")
+    assert opened_files == ["Music Theory.pdf", "next steps.txt"]
+    assert nav.current_path == str(start)
+
+    nav.handle_utterance("go to the music folder")
+    assert nav.current_path == str(music)
 
 
 def test_is_runnable():

@@ -2,7 +2,8 @@
 
 import json
 import logging
-from typing import Any, Callable, Optional
+from collections import deque
+from typing import Any, Callable, Deque, List, Optional
 
 from pynput import keyboard
 from vosk import KaldiRecognizer
@@ -13,14 +14,28 @@ logger = logging.getLogger("cedric.wakeword")
 class VoskWakeWordEngine:
     """Offline wake word detection using Vosk with a constrained grammar."""
 
+    # Without these, everything that sounds a little like "Cedric" is heard as "Cedric",
+    # because the grammar offers nothing closer.
+    DECOYS = (
+        "said rick", "said", "rick", "eric", "derek", "frederick", "patrick", "electric", "credit", "critic",
+        "cedar", "secret", "metric", "generic", "set", "trick", "read", "red", "sad",
+    )
+
+    # How much audio to keep, so that a command said right after the wake word is not lost
+    RECENT_SEC = 1.5
+
     def __init__(self, model: Any, keyword: str = "cedric", sample_rate: int = 16000):
         keyword = keyword.strip().lower()
-        self._keywords = {keyword}
+        self.keywords = {keyword}
+        decoys = set()
         if keyword == "cedric":
-            self._keywords.add("cedrick")  # the spelling Vosk usually returns
+            self.keywords.add("cedrick")  # the spelling Vosk usually returns
+            decoys.update(self.DECOYS)
+        self._recent: Deque[bytes] = deque()
+        self._recent_bytes = int(self.RECENT_SEC * sample_rate) * 2  # 16-bit samples
         self._recognizer = None
         try:
-            grammar = json.dumps(sorted(self._keywords | {"hey", "[unk]"}))
+            grammar = json.dumps(sorted(self.keywords | decoys | {"hey", "[unk]"}))
             self._recognizer = KaldiRecognizer(model, sample_rate, grammar)
             logger.info(f"Vosk wake word engine initialized (keyword: '{keyword}').")
         except Exception as e:
@@ -35,6 +50,10 @@ class VoskWakeWordEngine:
         if self._recognizer is None or not pcm_bytes:
             return False
 
+        self._recent.append(pcm_bytes)
+        while sum(map(len, self._recent)) > self._recent_bytes:
+            self._recent.popleft()
+
         try:
             if self._recognizer.AcceptWaveform(pcm_bytes):
                 text = json.loads(self._recognizer.Result()).get("text", "")
@@ -48,8 +67,14 @@ class VoskWakeWordEngine:
             logger.debug(f"Wake word process_frame error: {e}")
         return False
 
+    def take_recent_audio(self) -> List[bytes]:
+        """Returns the last frames, wake word included, and forgets them."""
+        frames = list(self._recent)
+        self._recent.clear()
+        return frames
+
     def _matches(self, text: str) -> bool:
-        return not self._keywords.isdisjoint(text.lower().split())
+        return not self.keywords.isdisjoint(text.lower().split())
 
     def close(self) -> None:
         self._recognizer = None

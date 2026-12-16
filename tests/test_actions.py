@@ -1,7 +1,12 @@
 """Unit tests for launching commands. Nothing is really opened."""
 
+import subprocess
+import sys
+
+import psutil
 import pytest
 from cedric.core import actions
+from cedric.core.priority import normal_priority
 from cedric.core.registry import CommandEntry
 
 
@@ -51,3 +56,17 @@ def test_unknown_app_or_type_fails(launched):
     assert not actions.execute_action(CommandEntry("x", type="exe", target="no-such-app-zzz"), {})
     assert not actions.execute_action(CommandEntry("x", type="bogus"), {})
     assert launched == []
+
+
+def test_programs_do_not_inherit_low_priority():
+    me = psutil.Process()
+    before = me.nice()
+    me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+    try:
+        with normal_priority():
+            child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+        assert psutil.Process(child.pid).nice() == psutil.NORMAL_PRIORITY_CLASS
+        assert me.nice() == psutil.BELOW_NORMAL_PRIORITY_CLASS
+        child.communicate()
+    finally:
+        me.nice(before)
