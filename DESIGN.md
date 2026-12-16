@@ -14,6 +14,7 @@ IDLE ── "Cedric, open ..." in one breath ───────────�
 
 | File | Role |
 |---|---|
+| `cedric.bat`, `run.py` | Launcher with first-time setup; entry point |
 | `cedric/main.py` | State machine, startup, error recovery, single instance check |
 | `cedric/core/wakeword.py` | Wake word and hotkey |
 | `cedric/core/audio.py`, `stt.py`, `tts.py` | Microphone, speech recognition (Vosk), speech (SAPI5) |

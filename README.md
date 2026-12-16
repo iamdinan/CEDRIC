@@ -7,14 +7,14 @@ Cedric opens apps, websites, files and folders by voice. Wake word detection, sp
 You need Windows 10 or 11 (64-bit), Python 3.11+ and a microphone. The speech model is included in `models/`.
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\pip install -r requirements.txt
-.\.venv\Scripts\python run.py
+.\cedric
 ```
+
+This runs `cedric.bat`, which you can also double-click. The first run creates `.venv` and installs the packages, which needs internet; later runs start right away. If you interrupt the first run, delete the `.venv` folder and start again. After `requirements.txt` changes, run `.\.venv\Scripts\pip install -r requirements.txt`.
 
 Only one copy runs at a time; a second one closes itself. If the microphone is unplugged, Cedric reconnects when it is back.
 
-To start Cedric at logon without a console window, use `--install` (or `--uninstall` to undo it):
+To start Cedric at logon without a console window, run it once as above, then use `--install` (or `--uninstall` to undo it):
 
 ```powershell
 .\.venv\Scripts\python scripts/setup_autostart.py --install
