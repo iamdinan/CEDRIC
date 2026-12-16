@@ -15,7 +15,7 @@ class CommandEntry:
 
     id: str
     name: str = ""
-    description: str = ""  # not read yet; kept for the planned LLM prompt (DESIGN.md)
+    description: str = ""  # not read yet; kept for the planned LLM prompt (docs/design.md)
     aliases: List[str] = field(default_factory=list)
     type: str = "exe"
     target: str = ""

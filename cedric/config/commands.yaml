@@ -5,7 +5,7 @@
 #   fallback_exe: launched if the URI cannot be opened (uri only)
 #   needs_internet: true to check the connection first (default false)
 #   reply:   spoken before launching (default "Opening <name>.")
-#   description: not used yet, kept for the planned LLM router (see DESIGN.md)
+#   description: not used yet, kept for the planned LLM router (see docs/design.md)
 
 - id: youtube
   name: YouTube

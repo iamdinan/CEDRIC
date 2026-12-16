@@ -1,91 +1,32 @@
-# Cedric: Voice Task Assistant (Windows)
+![Cedric: open apps, websites, files and folders by voice](docs/images/banner.svg)
 
-Cedric opens apps, websites, files and folders by voice. Wake word detection, speech recognition and speech all run on your machine; only the web commands need internet. It runs at below-normal priority and uses about 165 MB of RAM, or about 335 MB in File Explorer mode.
+# Cedric
 
-## Setup
+Cedric is a lightweight voice assistant for Windows that opens apps, websites, files and folders. Speech is processed on your machine, so only the web commands need internet. It uses about 185 MB of RAM.
 
-You need Windows 10 or 11 (64-bit), Python 3.11+ and a microphone. The speech model is included in `models/`.
+## Quick start
+
+You need Windows 10 or 11 (64-bit), Python 3.11+ and a microphone.
 
 ```powershell
 .\cedric
 ```
 
-This runs `cedric.bat`, which you can also double-click. The first run creates `.venv` and installs the packages, which needs internet; later runs start right away. If you interrupt the first run, delete the `.venv` folder and start again. After `requirements.txt` changes, run `.\.venv\Scripts\pip install -r requirements.txt`.
+The first run installs what Cedric needs, which requires internet. When the tray icon turns blue, say:
 
-Only one copy runs at a time; a second one closes itself. If the microphone is unplugged, Cedric reconnects when it is back.
+> **"Cedric, open GitHub"**
 
-To start Cedric at logon without a console window, run it once as above, then use `--install` (or `--uninstall` to undo it):
+You can also press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>, wait for the reply, and speak. Some things to try:
 
-```powershell
-.\.venv\Scripts\python scripts/setup_autostart.py --install
-```
+- "open YouTube", "open VS Code", "open Settings"
+- "open file explorer", then the name of a folder or file
+- "what can you do"
+- "go to sleep", "quit"
 
-## Usage
+A card at the bottom of the screen shows what Cedric hears and says. Right-click the tray icon for the menu.
 
-Say **"Cedric"** or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd>, wait for the reply, then speak:
+## Documentation
 
-```
-You:    "Cedric"
-Cedric: [beep] "Listening."
-You:    "Open GitHub"
-Cedric: "Opening GitHub."
-```
-
-You can also say it in one breath, without waiting: "Cedric, open GitHub".
-
-If Cedric is unsure, it asks "Did you mean ...?". Answer yes or no, or say another command.
-
-| Say | Result |
-|---|---|
-| "open ..." YouTube, GitHub, Gmail, WhatsApp, Claude, Gemini, ChatGPT | Opens the site in Chrome |
-| "open ..." VS Code, Terminal, Spotify, Postman, OpenCode, Antigravity, Settings | Opens the app |
-| "open file explorer" | Starts File Explorer mode (below) |
-| "what can you do", "help" | Lists commands |
-| "repeat that" | Repeats the last reply |
-| "cancel", "never mind", "stop" | Cancels |
-| "stop listening", "go to sleep" | Ignores the wake word until you press the hotkey |
-| "quit", "goodbye", "shut down" | Closes Cedric, after a "yes" |
-
-"Launch", "start", "run" and "pull up" work like "open", and "open" can be left out.
-
-### File Explorer mode
-
-Cedric starts in the folder that is open in File Explorer, or opens a window if there is none. It keeps up when you click into another folder or when files are added, so you can mix mouse and voice.
-
-| Say | Result |
-|---|---|
-| a folder or file name, with or without "open" | Opens it |
-| "go back", "go up" | Previous folder, parent folder |
-| "downloads", "documents", "desktop", "c drive", ... | Jumps there |
-| "read this folder", "show more" | Reads the entries, 10 at a time |
-| "one" to "five", or "none" / "cancel" | Picks from several matches |
-| "exit", "done" | Leaves the mode; so do 15 seconds of silence. Say "open done" for a file with that name |
-
-Cedric asks before it runs a program or script, or opens a file it is not sure about.
-
-## Configuration
-
-The files are in `cedric/config/`:
-
-- `commands.yaml`: the voice commands. The options are explained at the top of the file.
-- `settings.yaml`: hotkey, wake word, match thresholds, timeouts, voice and app paths. Under `wakeword`, `spoken_reply: false` replaces "Yes?" with just the beep, and `grace_sec` is how long Cedric waits for a command in the same breath before it replies. Cedric fills in missing app paths itself, which rewrites the file and drops any comments.
-- `explorer_aliases.yaml`: shortcuts for File Explorer mode.
-
-A new website only needs this in `commands.yaml`:
-
-```yaml
-- id: wikipedia
-  name: Wikipedia
-  type: url
-  target: "https://www.wikipedia.org"
-  needs_internet: true
-```
-
-## Development
-
-```powershell
-.\.venv\Scripts\python -m pytest
-.\.venv\Scripts\python tests/replay_tool.py --text "open github"
-```
-
-The replay tool shows how Cedric would interpret text or a recording without opening anything. Every utterance and its match score is logged to `logs/cedric.log`. See [DESIGN.md](DESIGN.md) for how it works and what is planned.
+- [Using Cedric](docs/usage.md): all commands, File Explorer mode, starting at logon, troubleshooting
+- [Configuration](docs/configuration.md): add commands, change the hotkey, wake word and voice
+- [Design and development](docs/design.md): tests, how it works, limitations, plans
