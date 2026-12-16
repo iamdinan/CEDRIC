@@ -3,7 +3,7 @@
 from pathlib import Path
 import pytest
 from cedric.core.registry import CommandRegistry
-from cedric.core.router import RuleRouter, RouterContext
+from cedric.core.router import RuleRouter
 
 COMMANDS_FILE = Path(__file__).resolve().parent.parent / "cedric" / "config" / "commands.yaml"
 
@@ -64,10 +64,20 @@ def test_no_match(router):
         assert res.confidence < 85.0
 
 
-def test_router_context():
-    context = RouterContext()
-    context.update(action="youtube", utterance="open youtube", reply="Opening YouTube.")
-    assert context.last_action == "youtube"
-    assert context.last_utterance == "open youtube"
-    assert context.last_reply == "Opening YouTube."
+@pytest.mark.parametrize("text", ["go", "to", "go to", "show", "do", "that", "you", "list", "open help", "mute spotify"])
+def test_stray_words_are_not_meta_commands(router, text):
+    assert router.route(text).status != "meta"
 
+
+def test_help_inside_sentence_does_not_list_commands(router):
+    assert router.route("help me open youtube").meta_action is None
+
+
+def test_stop_cancels_instead_of_sleeping(router):
+    assert router.route("stop").meta_action == "cancel"
+
+
+def test_every_listed_meta_phrase_still_works(router):
+    for meta_id, phrases in RuleRouter.META_COMMANDS.items():
+        for phrase in phrases:
+            assert router.route(phrase).meta_action == meta_id, phrase

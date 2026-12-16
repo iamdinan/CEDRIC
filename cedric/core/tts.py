@@ -1,107 +1,84 @@
-"""Text-To-Speech (TTS) interface and Windows SAPI5 pyttsx3 implementation."""
+"""Text-to-speech through Windows SAPI5."""
 
 import logging
-import threading
-from abc import ABC, abstractmethod
-from typing import Optional, Callable
+import math
+from typing import Callable, Optional
+
+import win32com.client
 
 logger = logging.getLogger("cedric.tts")
 
 
-class Speaker(ABC):
-    """Abstract interface for speech synthesis engines."""
-
-    @abstractmethod
-    def speak(self, text: str) -> None:
-        """Speaks the provided text synchronously or blocking until audio completes."""
-        pass
-
-    @abstractmethod
-    def stop(self) -> None:
-        """Stops ongoing speech if any."""
-        pass
+def _wpm_to_sapi_rate(wpm: float) -> int:
+    """Maps words per minute onto SAPI's -10..10 scale."""
+    return max(-10, min(10, int(math.log(max(wpm, 1) / 156.63, 1.11))))
 
 
-class Pyttsx3Speaker(Speaker):
-    """pyttsx3 (Windows SAPI5) speech engine implementation."""
+class SapiSpeaker:
+    """Windows SAPI5 voice, driven directly through COM.
+
+    Do not swap this for pyttsx3: version 2.99 cancels every utterance after the
+    first one, which leaves Cedric mute and re-opens the microphone immediately.
+    """
+
+    # SpeechVoiceSpeakFlags
+    _SPEAK_ASYNC = 1
+    _PURGE_BEFORE_SPEAK = 2
+    _IS_NOT_XML = 16
 
     def __init__(
         self,
         rate: int = 185,
         volume: float = 1.0,
         voice_id: Optional[str] = None,
-        on_start: Optional[Callable[[], None]] = None,
-        on_finish: Optional[Callable[[], None]] = None,
+        on_start: Callable[[], None] = lambda: None,
+        on_finish: Callable[[], None] = lambda: None,
     ):
         self.rate = rate
         self.volume = volume
         self.voice_id = voice_id
         self.on_start = on_start
         self.on_finish = on_finish
-        self._lock = threading.Lock()
-        self._engine = None
-        # BUG-09 fix: separate flag so stop() can signal the engine without
-        # waiting for the speak() lock, allowing mid-speech interruption.
-        self._stop_requested = threading.Event()
-        self._init_engine()
+        self._voice = None
+        self._init_voice()
 
-    def _init_engine(self) -> None:
+    def _init_voice(self) -> None:
         try:
-            import pyttsx3
-            # Initialize SAPI5 engine
-            self._engine = pyttsx3.init("sapi5")
-            self._engine.setProperty("rate", self.rate)
-            self._engine.setProperty("volume", self.volume)
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
             if self.voice_id:
-                self._engine.setProperty("voice", self.voice_id)
-            logger.info("Initialized pyttsx3 SAPI5 speaker.")
+                match = next((v for v in voice.GetVoices() if v.Id == self.voice_id), None)
+                if match is not None:
+                    voice.Voice = match
+                else:
+                    logger.warning(f"Voice '{self.voice_id}' not found. Using the default voice.")
+            voice.Rate = _wpm_to_sapi_rate(self.rate)
+            voice.Volume = max(0, min(100, round(self.volume * 100)))
+            self._voice = voice
+            logger.info("Initialized SAPI5 speaker.")
         except Exception as e:
-            logger.error(f"Failed to initialize pyttsx3: {e}", exc_info=True)
-            self._engine = None
+            logger.error(f"Failed to initialize SAPI5 speaker: {e}", exc_info=True)
 
     def speak(self, text: str) -> None:
+        """Speaks the text and blocks until it has finished."""
         if not text:
             return
 
-        with self._lock:
-            self._stop_requested.clear()
+        logger.info(f"Speaking: '{text}'")
+        self.on_start()
+        try:
+            if self._voice is None:
+                self._init_voice()
+            if self._voice is not None:
+                self._speak_and_wait(text)
+        except Exception as e:
+            logger.error(f"Error during TTS speak: {e}", exc_info=True)
+            self._voice = None  # re-initialize on the next call
+        finally:
+            self.on_finish()
 
-            if self.on_start:
-                try:
-                    self.on_start()
-                except Exception as e:
-                    logger.debug(f"Error in on_start callback: {e}")
-
-            logger.info(f"Speaking: '{text}'")
-            try:
-                if self._engine is None:
-                    self._init_engine()
-
-                if self._engine:
-                    self._engine.say(text)
-                    self._engine.runAndWait()
-                else:
-                    print(f"[Cedric Speech]: {text}")
-            except Exception as e:
-                logger.error(f"Error during TTS speak: {e}", exc_info=True)
-                # Re-initialize engine if crashed
-                self._engine = None
-            finally:
-                if self.on_finish:
-                    try:
-                        self.on_finish()
-                    except Exception as e:
-                        logger.debug(f"Error in on_finish callback: {e}")
-
-    def stop(self) -> None:
-        # BUG-09 fix: signal the stop event first (non-blocking), then try the
-        # engine stop without waiting for the speak() lock.  This lets stop()
-        # interrupt an in-progress runAndWait() from another thread.
-        self._stop_requested.set()
-        engine = self._engine  # snapshot reference without locking
-        if engine:
-            try:
-                engine.stop()
-            except Exception as e:
-                logger.debug(f"Error stopping TTS: {e}")
-
+    def _speak_and_wait(self, text: str) -> None:
+        # Asynchronous with a deadline, so a hung audio device cannot freeze Cedric
+        self._voice.Speak(text, self._SPEAK_ASYNC | self._IS_NOT_XML)
+        if not self._voice.WaitUntilDone(10_000 + 300 * len(text)):
+            logger.error("Speech did not finish in time. Cancelling it.")
+            self._voice.Speak("", self._SPEAK_ASYNC | self._PURGE_BEFORE_SPEAK)

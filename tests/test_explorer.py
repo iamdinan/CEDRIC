@@ -1,9 +1,9 @@
 """Unit tests for File Explorer voice navigation matching and ambiguity resolution."""
 
 import os
-from unittest.mock import MagicMock
 import pytest
-from cedric.modes.explorer_nav import ExplorerNavMode, normalize_fs_name
+from cedric.modes import explorer_nav as explorer_module
+from cedric.modes.explorer_nav import ExplorerNavMode, is_runnable
 
 
 class DummySpeaker:
@@ -13,9 +13,6 @@ class DummySpeaker:
     def speak(self, text: str) -> None:
         self.spoken.append(text)
 
-    def stop(self) -> None:
-        pass
-
 
 class DummySTT:
     def __init__(self):
@@ -23,6 +20,15 @@ class DummySTT:
 
     def set_grammar(self, phrases):
         self.grammar = phrases
+
+
+@pytest.fixture(autouse=True)
+def opened_files(monkeypatch):
+    """Keeps tests from opening real Explorer windows and files; records what would open."""
+    opened = []
+    monkeypatch.setattr(explorer_module.os, "startfile", lambda p: opened.append(os.path.basename(p)))
+    monkeypatch.setattr(ExplorerNavMode, "sync_explorer_window", lambda self, path: None)
+    return opened
 
 
 @pytest.fixture
@@ -99,3 +105,78 @@ def test_explorer_history_stack(explorer_nav):
     nav.handle_utterance("go up")
     assert nav.current_path == str(tmp_path)
 
+
+def test_loose_match_never_runs_program(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "theme installer.exe").write_text("sample")
+    nav.enter()
+
+    nav.handle_utterance("the")
+    assert opened_files == []
+    assert "Say yes or no" in speaker.spoken[-1]
+
+    nav.handle_utterance("no")
+    assert opened_files == []
+    assert nav.pending_file is None
+
+
+def test_program_needs_yes_even_when_named_exactly(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "setup.exe").write_text("sample")
+    nav.enter()
+
+    nav.handle_utterance("open setup")
+    assert opened_files == []
+    assert nav.handle_utterance("yes") is True
+    assert opened_files == ["setup.exe"]
+
+
+def test_unrelated_reply_drops_pending_file(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "setup.exe").write_text("sample")
+    nav.enter()
+
+    nav.handle_utterance("setup")
+    nav.handle_utterance("go back")
+    nav.handle_utterance("yes")
+    assert opened_files == []
+
+
+def test_clearly_named_document_opens_directly(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "Final_Report_v2.pdf").write_text("sample")
+    nav.enter()
+
+    nav.handle_utterance("open final report")
+    assert opened_files == ["Final_Report_v2.pdf"]
+
+
+def test_unclear_document_is_confirmed(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "presentation.pdf").write_text("sample")
+    nav.enter()
+
+    nav.handle_utterance("sent")
+    assert opened_files == []
+    nav.handle_utterance("yes")
+    assert opened_files == ["presentation.pdf"]
+
+
+def test_choosing_a_program_by_number_is_confirmed(explorer_nav, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "report a.exe").write_text("sample")
+    (tmp_path / "report b.exe").write_text("sample")
+    nav.enter()
+
+    nav.handle_utterance("report")
+    nav.handle_utterance("one")
+    assert opened_files == []
+    nav.handle_utterance("yes")
+    assert len(opened_files) == 1
+
+
+def test_is_runnable():
+    for name in ("a.exe", "a.BAT", "a.ps1", "a.lnk", "a.py", "a.msi", "invoice.pdf.exe", "a.exe. "):
+        assert is_runnable(name), name
+    for name in ("a.pdf", "a.txt", "a.docx", "a.mp4", "README"):
+        assert not is_runnable(name), name

@@ -1,4 +1,4 @@
-# Explorer aliases for difficult or custom spoken names
+# Folder and file shortcuts for File Explorer mode
 # Format: spoken name: "folder or file path"
 
 downloads: "~/Downloads"

@@ -1,6 +1,5 @@
 """Unit tests for utterance and filesystem name normalization."""
 
-import pytest
 from cedric.core.router import normalize_utterance
 from cedric.modes.explorer_nav import normalize_fs_name
 

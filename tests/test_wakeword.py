@@ -1,29 +1,21 @@
-"""Unit tests for VoskWakeWordEngine and keyword detection."""
+"""Unit tests for VoskWakeWordEngine."""
 
 import pytest
 from cedric.core.wakeword import VoskWakeWordEngine
 
 
-def test_vosk_wakeword_init():
-    engine = VoskWakeWordEngine(keyword="cedric")
-    assert engine.is_available is True
-    engine.close()
+@pytest.fixture(scope="module")
+def engine(stt):
+    return VoskWakeWordEngine(stt.model)
 
 
-def test_vosk_keyword_matching():
-    engine = VoskWakeWordEngine(keyword="cedric")
-    assert engine._matches("cedric") is True
-    assert engine._matches("hey cedric") is True
-    assert engine._matches("cedrick") is True
-    assert engine._matches("hello world") is False
-    assert engine._matches("") is False
-    assert engine._matches("computer") is False
-    engine.close()
+def test_keyword_matching(engine):
+    assert engine.is_available
+    for text in ("cedric", "hey cedric", "cedrick", "[unk] cedrick"):
+        assert engine._matches(text), text
+    for text in ("", "hello world", "computer"):
+        assert not engine._matches(text), text
 
 
-def test_vosk_process_silent_frame():
-    engine = VoskWakeWordEngine(keyword="cedric")
-    silent_frame = b"\x00" * 1024  # 512 samples of 16-bit PCM
-    result = engine.process_frame(silent_frame)
-    assert result is False
-    engine.close()
+def test_silence_does_not_trigger(engine):
+    assert engine.process_frame(b"\x00" * 1024) is False
