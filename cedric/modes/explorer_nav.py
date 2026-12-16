@@ -3,14 +3,13 @@
 import logging
 import os
 import re
-import subprocess
 import time
-from typing import AbstractSet, Any, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Set, Tuple
 
-import win32com.client
 import yaml
 from rapidfuzz import fuzz
 
+from cedric.core import explorer_window
 from cedric.core.priority import normal_priority
 
 logger = logging.getLogger("cedric.modes.explorer")
@@ -45,6 +44,15 @@ WEAK_WORDS = frozenset({"a", "an", "the", "of", "and", "or", "to", "in", "on", "
 def strip_words(text: str, words: AbstractSet[str]) -> str:
     """Removes the given words, unless nothing else would be left."""
     return " ".join(w for w in text.split() if w not in words) or text
+
+
+def is_same_folder(a: str, b: str) -> bool:
+    if os.path.normcase(a) == os.path.normcase(b):
+        return True
+    try:
+        return os.path.samefile(a, b)  # the same folder under two names
+    except OSError:
+        return False
 
 
 def is_runnable(path: str) -> bool:
@@ -93,6 +101,10 @@ class ExplorerNavMode:
     NUMBERS = ("one", "two", "three", "four", "five")
     READ_BATCH = 10
 
+    # How often to look for changes, and how long Explorer may take to show a folder
+    CHECK_INTERVAL_SEC = 1.0
+    NAVIGATION_SEC = 3.0
+
     def __init__(
         self,
         speaker,
@@ -118,6 +130,11 @@ class ExplorerNavMode:
         self.read_index = 0
         self.last_interaction_time = time.monotonic()
 
+        self._known_names: Set[str] = set()  # everything in the folder, also beyond max_entries
+        self._navigated_at: Optional[float] = None  # when Cedric last changed the window's folder
+        self._last_check = 0.0
+        self._update_pending = False
+
     @staticmethod
     def _load_aliases(alias_file: Optional[str]) -> Dict[str, str]:
         if not alias_file or not os.path.isfile(alias_file):
@@ -131,28 +148,65 @@ class ExplorerNavMode:
             logger.error(f"Failed to load explorer aliases: {e}")
             return {}
 
-    def sync_explorer_window(self, folder_path: str) -> None:
-        """Shows the folder in the open Explorer window, or in a new one if there is none."""
-        try:
-            for window in win32com.client.Dispatch("Shell.Application").Windows():
-                try:
-                    if "explorer.exe" in window.FullName.lower():
-                        window.Navigate2(folder_path)
-                        logger.info(f"Navigated existing Explorer window to: {folder_path}")
-                        return
-                except Exception:
-                    continue
-        except Exception as e:
-            logger.warning(f"COM Explorer navigation failed: {e}")
+    def _show_in_explorer(self) -> None:
+        explorer_window.show_folder(self.current_path)
+        self._navigated_at = time.monotonic()
 
-        logger.info(f"Opening a new Explorer window: {folder_path}")
-        with normal_priority():
-            subprocess.Popen(["explorer.exe", folder_path])
+    def _window_folder(self) -> Optional[str]:
+        """Returns the folder the user opened in Explorer, or None if it is still the current one."""
+        folder = explorer_window.get_open_folder()
+        if folder is None:
+            return None
+        if is_same_folder(folder, self.current_path):
+            self._navigated_at = None  # the window has arrived where Cedric sent it
+            return None
+        if self._navigated_at is not None and time.monotonic() - self._navigated_at < self.NAVIGATION_SEC:
+            return None  # still showing the folder before
+        return folder
+
+    def _contents_changed(self) -> bool:
+        """True if files were added, removed or renamed since the folder was read."""
+        try:
+            # Do not compare the folder's timestamp instead: a file created right after
+            # reading the folder can leave it unchanged
+            names = {n for n in os.listdir(self.current_path) if self.show_hidden or not n.startswith(".")}
+        except OSError:
+            return False
+        return names != self._known_names
+
+    def has_changed(self) -> bool:
+        """True if the user opened another folder in Explorer or the contents of this one changed.
+        Meant to be called all the time while waiting for speech; it only looks once a second."""
+        now = time.monotonic()
+        if self._update_pending or now - self._last_check < self.CHECK_INTERVAL_SEC:
+            return self._update_pending
+        self._last_check = now
+        self._update_pending = self._window_folder() is not None or self._contents_changed()
+        return self._update_pending
+
+    def update(self) -> None:
+        """Catches up with the Explorer window and the folder contents, without saying anything."""
+        self._update_pending = False
+        folder = self._window_folder()
+        if folder:
+            logger.info(f"Following the Explorer window to: {folder}")
+            self.history.append(self.current_path)
+            self.current_path = folder
+            self.ambiguous_options = []
+            self.pending_file = None
+            self.refresh_directory_contents()
+            self.last_interaction_time = time.monotonic()  # using the mouse is activity too
+        elif self._contents_changed():
+            logger.info("The folder contents changed. Reading them again.")
+            read_index = self.read_index
+            self.refresh_directory_contents()
+            self.read_index = read_index
 
     def refresh_directory_contents(self) -> None:
         """Lists current_path and rebuilds the speech grammar from its entry names."""
         self.current_entries = []
         self.read_index = 0
+        self._known_names = set()
 
         try:
             with os.scandir(self.current_path) as it:
@@ -165,6 +219,7 @@ class ExplorerNavMode:
             logger.error(f"Error scanning directory {self.current_path}: {e}")
             return
 
+        self._known_names = {e.name for e in entries}
         for entry in entries[:self.max_entries]:
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)
@@ -189,12 +244,18 @@ class ExplorerNavMode:
         logger.info(f"Explorer grammar updated with {len(phrases)} phrases.")
 
     def enter(self) -> None:
-        """Enters Explorer navigation mode."""
+        """Enters Explorer navigation mode, in the folder that is open in Explorer if there is one."""
         self.history.clear()
         self.ambiguous_options = []
         self.pending_file = None
+        self._update_pending = False
+        self._navigated_at = None
+        open_folder = explorer_window.get_open_folder()
+        if open_folder:
+            self.current_path = open_folder
+        else:
+            self._show_in_explorer()
         logger.info(f"Entered Explorer Nav mode at: {self.current_path}")
-        self.sync_explorer_window(self.current_path)
         self.refresh_directory_contents()
         self.speaker.speak(f"File Explorer ready in {os.path.basename(self.current_path) or 'root'}.")
         self.last_interaction_time = time.monotonic()
@@ -350,7 +411,7 @@ class ExplorerNavMode:
             self.history.append(self.current_path)
 
         self.current_path = new_path
-        self.sync_explorer_window(new_path)
+        self._show_in_explorer()
         self.refresh_directory_contents()
         self.speaker.speak(f"Opened {os.path.basename(new_path) or new_path}.")
 

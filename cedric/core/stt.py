@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from vosk import KaldiRecognizer, Model, SetLogLevel
 
@@ -40,6 +40,11 @@ class VoskSTT:
     # Seconds of silence that end an utterance, and the longest utterance allowed
     END_SILENCE_SEC = 1.2
     MAX_UTTERANCE_SEC = 15.0
+
+    # Frames (of 32 ms) to hand back when stop_waiting() ends the wait. Speech may just have
+    # begun, and the recognizer for the next vocabulary would miss it. Never do this when the
+    # same recognizer goes on: Vosk keeps undecoded audio and would hear it twice.
+    PUT_BACK_FRAMES = 10
 
     # Always in the grammar, whatever the commands or folder contents are
     CONTROL_WORDS = (
@@ -134,8 +139,16 @@ class VoskSTT:
 
         return _after_keyword(heard + _clean_text(rec.FinalResult()).split(), keywords)
 
-    def recognize_stream(self, audio_stream_manager, silence_timeout_sec: float = 5.0) -> Tuple[str, bool]:
+    def recognize_stream(
+        self,
+        audio_stream_manager,
+        silence_timeout_sec: float = 5.0,
+        stop_waiting: Callable[[], bool] = lambda: False,
+    ) -> Tuple[str, bool]:
         """Listens until an utterance ends. Returns (transcript, timed_out).
+
+        Also returns ("", True) when stop_waiting() says so, unless speech has begun. The
+        caller is expected to change the vocabulary then.
 
         Uses the grammar first; if that yields nothing usable, the same audio is
         retried once with open vocabulary.
@@ -150,6 +163,9 @@ class VoskSTT:
 
             if last_speech_time is None and now - start_time > silence_timeout_sec:
                 logger.info("Speech recognition timed out (initial silence).")
+                return "", True
+            if last_speech_time is None and stop_waiting():
+                audio_stream_manager.put_back(captured_frames[-self.PUT_BACK_FRAMES:])
                 return "", True
             if last_speech_time is not None and now - last_speech_time > self.END_SILENCE_SEC:
                 break

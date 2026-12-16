@@ -399,8 +399,16 @@ class CedricAssistant:
             self._leave_explorer_nav()
             return
 
-        transcript, _ = self.stt.recognize_stream(self.audio_manager, silence_timeout_sec=3.0)
-        if transcript and not self.explorer_nav.handle_utterance(transcript):
+        if self.explorer_nav.has_changed():
+            self.explorer_nav.update()
+        transcript, _ = self.stt.recognize_stream(
+            self.audio_manager, silence_timeout_sec=3.0, stop_waiting=self.explorer_nav.has_changed
+        )
+        if not transcript:
+            return
+        if self.explorer_nav.has_changed():
+            self.explorer_nav.update()  # so that "go up" starts from the folder on screen
+        if not self.explorer_nav.handle_utterance(transcript):
             self._leave_explorer_nav()
 
     def _leave_explorer_nav(self) -> None:

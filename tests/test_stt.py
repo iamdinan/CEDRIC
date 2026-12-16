@@ -26,6 +26,9 @@ class FakeMic:
         self.index += 1
         return self.frames.pop(0) if self.frames else None
 
+    def put_back(self, frames):
+        self.frames[:0] = frames
+
 
 def test_recognizer_is_reused(stt):
     """Regression: a new recognizer per utterance eventually crashes libvosk."""
@@ -90,3 +93,16 @@ def test_command_in_one_breath_with_the_wake_word(stt, said, expected):
     frames = synthesize(said)
     text = stt.recognize_after_wake_word(FakeMic(frames[20:]), frames[:20], {"cedric", "cedrick"}, grace_sec=0.6)
     assert text == expected
+
+
+def test_vocabulary_change_does_not_clip_speech(stt):
+    """The wait may end when speech has begun, but Vosk has not reported it yet."""
+    frames = synthesize("open youtube")
+    for interrupt_at in (3, 6, 9, 12):
+        stt.set_grammar(["open github", "github"])
+        mic = FakeMic(frames)
+        if stt.recognize_stream(mic, stop_waiting=lambda: mic.index >= interrupt_at) != ("", True):
+            break  # Vosk had noticed the speech, so the wait was not interrupted
+        stt.set_grammar(["open youtube", "youtube"])
+        stt._get_recognizer().FinalResult()  # a new recognizer holds no audio from before
+        assert stt.recognize_stream(mic) == ("open youtube", False)

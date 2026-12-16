@@ -79,3 +79,14 @@ def test_not_reopened_while_paused_or_after_stop(clock):
     clock[0] += 10
     mic.get_frame(0.001)
     assert mic._stream is None
+
+
+def test_returned_frames_come_first():
+    mic = AudioStreamManager()
+    mic._audio_callback(b"c", 1, None, None)
+    mic.put_back([b"a", b"b"])
+    assert [mic.get_frame(0.001) for _ in range(3)] == [b"a", b"b", b"c"]
+
+    mic.put_back([b"a"])
+    mic.pause()
+    assert mic.get_frame(0) is None

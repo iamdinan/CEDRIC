@@ -5,7 +5,8 @@ import queue
 import threading
 import time
 import winsound
-from typing import Optional
+from collections import deque
+from typing import Deque, List, Optional
 
 import sounddevice as sd
 
@@ -45,6 +46,7 @@ class AudioStreamManager:
         self.frame_length = frame_length
         self.channels = channels
         self.frame_queue: queue.Queue[bytes] = queue.Queue(maxsize=max_queue_size)
+        self._returned: Deque[bytes] = deque()  # comes before frame_queue
         self.is_paused = False
         self._stream: Optional[sd.RawInputStream] = None
         self._is_started = False
@@ -58,7 +60,7 @@ class AudioStreamManager:
         if self.is_paused:
             return
         if self.frame_queue.full():
-            self.get_frame(timeout=0)  # drop the oldest frame to avoid latency buildup
+            self._next_queued(timeout=0)  # drop the oldest frame to avoid latency buildup
         try:
             self.frame_queue.put_nowait(bytes(indata))
         except queue.Full:
@@ -127,6 +129,7 @@ class AudioStreamManager:
     def pause(self) -> None:
         """Stops collecting frames and drops buffered ones (used while Cedric speaks)."""
         self.is_paused = True
+        self._returned.clear()
         while self.get_frame(timeout=0) is not None:
             pass
 
@@ -136,6 +139,15 @@ class AudioStreamManager:
 
     def get_frame(self, timeout: float = 0.1) -> Optional[bytes]:
         """Gets the next PCM audio frame from the queue."""
+        if self._returned:
+            return self._returned.popleft()
+        return self._next_queued(timeout)
+
+    def put_back(self, frames: List[bytes]) -> None:
+        """Returns frames, so that the next get_frame calls deliver them again."""
+        self._returned.extendleft(reversed(frames))
+
+    def _next_queued(self, timeout: float) -> Optional[bytes]:
         try:
             return self.frame_queue.get(block=timeout > 0, timeout=timeout or None)
         except queue.Empty:

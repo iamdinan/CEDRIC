@@ -27,8 +27,32 @@ def opened_files(monkeypatch):
     """Keeps tests from opening real Explorer windows and files; records what would open."""
     opened = []
     monkeypatch.setattr(explorer_module.os, "startfile", lambda p: opened.append(os.path.basename(p)))
-    monkeypatch.setattr(ExplorerNavMode, "sync_explorer_window", lambda self, path: None)
     return opened
+
+
+class FakeWindow:
+    """The folder in the Explorer window. None means there is no window."""
+
+    folder = None
+
+    def show_folder(self, path):
+        self.folder = path
+
+
+@pytest.fixture(autouse=True)
+def window(monkeypatch):
+    fake = FakeWindow()
+    monkeypatch.setattr(explorer_module.explorer_window, "show_folder", fake.show_folder)
+    monkeypatch.setattr(explorer_module.explorer_window, "get_open_folder", lambda: fake.folder)
+    return fake
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """A clock the test moves by hand."""
+    now = [100.0]
+    monkeypatch.setattr(explorer_module.time, "monotonic", lambda: now[0])
+    return now
 
 
 @pytest.fixture
@@ -249,3 +273,96 @@ def test_is_runnable():
         assert is_runnable(name), name
     for name in ("a.pdf", "a.txt", "a.docx", "a.mp4", "README"):
         assert not is_runnable(name), name
+
+
+def test_starts_in_the_folder_open_in_explorer(explorer_nav, window):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "Open Here").mkdir()
+    window.folder = str(tmp_path / "Open Here")
+    nav.enter()
+    assert nav.current_path == str(tmp_path / "Open Here")
+    assert speaker.spoken == ["File Explorer ready in Open Here."]
+
+
+def test_opens_a_window_if_there_is_none(explorer_nav, window):
+    nav, speaker, tmp_path = explorer_nav
+    nav.enter()
+    assert window.folder == str(tmp_path)
+
+
+def test_follows_clicks_in_explorer(explorer_nav, window, clock, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    clicked = tmp_path / "Clicked"
+    clicked.mkdir()
+    (clicked / "report.pdf").write_text("sample")
+    nav.enter()
+    clock[0] += 2
+    assert not nav.has_changed()
+    speaker.spoken.clear()
+
+    window.folder = str(clicked)
+    clock[0] += 10
+    assert nav.has_changed()
+    nav.update()
+    assert nav.current_path == str(clicked)
+    assert "report" in nav.stt_engine.grammar
+    assert speaker.spoken == []  # talking would pause the microphone
+    assert not nav.is_inactive()
+    assert not nav.has_changed()
+
+    nav.handle_utterance("report")
+    assert opened_files == ["report.pdf"]
+    nav.handle_utterance("go back")
+    assert nav.current_path == window.folder == str(tmp_path)
+
+
+def test_following_drops_an_unanswered_question(explorer_nav, window, clock, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "setup.exe").write_text("sample")
+    (tmp_path / "Clicked").mkdir()
+    nav.enter()
+    nav.handle_utterance("setup")
+    window.folder = str(tmp_path / "Clicked")
+    clock[0] += 5
+    nav.update()
+    nav.handle_utterance("yes")
+    assert opened_files == []
+
+
+def test_slow_explorer_does_not_undo_a_voice_command(explorer_nav, window, clock, monkeypatch):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "Target").mkdir()
+    nav.enter()
+    clock[0] += 5
+    assert not nav.has_changed()
+
+    monkeypatch.setattr(explorer_module.explorer_window, "show_folder", lambda path: None)  # not there yet
+    nav.handle_utterance("target")
+    clock[0] += 2
+    assert not nav.has_changed()
+    assert nav.current_path == str(tmp_path / "Target")
+
+
+def test_window_without_a_folder_changes_nothing(explorer_nav, window, clock):
+    nav, speaker, tmp_path = explorer_nav
+    nav.enter()
+    window.folder = None  # closed, or showing "This PC"
+    clock[0] += 10
+    assert not nav.has_changed()
+    nav.update()
+    assert nav.current_path == str(tmp_path)
+
+
+def test_new_files_are_noticed(explorer_nav, clock, opened_files):
+    nav, speaker, tmp_path = explorer_nav
+    (tmp_path / "old.txt").write_text("sample")
+    nav.enter()
+    nav.read_index = 1
+    (tmp_path / "fresh download.pdf").write_text("sample")
+    clock[0] += 2
+    assert nav.has_changed()
+    nav.update()
+    assert nav.read_index == 1  # "show more" continues where it was
+    assert nav.history == []
+    nav.handle_utterance("fresh download")
+    assert opened_files == ["fresh download.pdf"]

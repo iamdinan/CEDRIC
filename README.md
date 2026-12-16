@@ -50,6 +50,8 @@ If Cedric is unsure, it asks "Did you mean ...?". Answer yes or no, or say anoth
 
 ### File Explorer mode
 
+Cedric starts in the folder that is open in File Explorer, or opens a window if there is none. It keeps up when you click into another folder or when files are added, so you can mix mouse and voice.
+
 | Say | Result |
 |---|---|
 | a folder or file name, with or without "open" | Opens it |
