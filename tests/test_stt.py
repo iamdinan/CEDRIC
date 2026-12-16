@@ -1,5 +1,7 @@
 """Tests for recognizer reuse, the crash-proof worker and one-breath commands."""
 
+import time
+
 import pytest
 import win32com.client
 
@@ -63,7 +65,11 @@ def test_changing_vocabularies_use_the_worker(stt, folder_grammar):
     assert process.wait(timeout=5) is not None
 
 
-def test_worker_crash_in_mid_utterance_is_survived(stt, folder_grammar):
+@pytest.mark.parametrize("restart_delay", [0, 1.5])
+def test_worker_crash_in_mid_utterance_is_survived(stt, folder_grammar, monkeypatch, restart_delay):
+    """Regression: a restart longer than END_SILENCE_SEC used to cut off the rest."""
+    start = stt._isolated._start
+    monkeypatch.setattr(stt._isolated, "_start", lambda: (time.sleep(restart_delay), start()))
     killed = []
 
     def kill_once(index):

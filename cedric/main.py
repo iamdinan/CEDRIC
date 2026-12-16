@@ -13,10 +13,10 @@ from typing import Any, Callable, Dict, Optional, Tuple
 import win32api
 import win32event
 import winerror
-import yaml
 
 from cedric.core.actions import execute_action, resolve_exe_path
 from cedric.core.audio import AudioStreamManager, play_wake_beep
+from cedric.core.config import load_config, local_file, save_local
 from cedric.core.net import is_online
 from cedric.core.priority import set_below_normal_priority
 from cedric.core.registry import CommandEntry, CommandRegistry
@@ -77,7 +77,7 @@ class CedricAssistant:
     # Not in commands.yaml, but confirmed and run like the commands there
     QUIT_COMMAND = CommandEntry("quit", type="quit", reply="Goodbye.")
 
-    # Apps whose paths are discovered at startup: settings.yaml key -> executable name
+    # Apps whose paths are discovered at startup: key in the "paths" setting -> executable name
     APPS = {
         "vscode": "code",
         "antigravity": "antigravity",
@@ -91,7 +91,7 @@ class CedricAssistant:
         self.ui = ui or UiBridge()
         config_path = Path(config_dir) if config_dir else PROJECT_ROOT / "cedric" / "config"
         self.settings_file = config_path / "settings.yaml"
-        self.settings = self._load_settings()
+        self.settings = load_config(self.settings_file)
         setup_logging(self._section("logging"))
         set_below_normal_priority()
 
@@ -168,36 +168,26 @@ class CedricAssistant:
     def _section(self, name: str) -> Dict[str, Any]:
         return self.settings.get(name) or {}
 
-    def _load_settings(self) -> Dict[str, Any]:
-        if not self.settings_file.is_file():
-            return {}
-        with open(self.settings_file, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
-
-    def _save_settings(self) -> None:
-        try:
-            with open(self.settings_file, "w", encoding="utf-8") as f:
-                yaml.safe_dump(self.settings, f, default_flow_style=False, sort_keys=False)
-            logger.info(f"Updated settings saved to {self.settings_file}")
-        except Exception as e:
-            logger.error(f"Failed to save settings: {e}")
-
     def _update_app_paths(self) -> None:
-        """Finds apps whose configured path is missing, and saves the result to settings.yaml."""
-        paths = self.settings.setdefault("paths", {})
-        updated = False
+        """Finds apps whose configured path is missing, and saves the result to settings.local.yaml."""
+        paths = self.settings["paths"] = self._section("paths")
+        found = {}
         for key, target in self.APPS.items():
             if paths.get(key) and Path(paths[key]).exists():
                 continue
-            resolved = resolve_exe_path(target, paths)
+            resolved = resolve_exe_path(target, paths, exact=True)
             if resolved:
-                paths[key] = resolved
+                paths[key] = found[key] = resolved
                 logger.info(f"Resolved path for '{key}': {resolved}")
-                updated = True
             else:
                 logger.warning(f"Could not automatically locate path for app '{key}' (target: {target})")
-        if updated:
-            self._save_settings()
+        if not found:
+            return
+        try:
+            save_local(self.settings_file, "paths", found)
+            logger.info(f"App paths saved to {local_file(self.settings_file)}")
+        except Exception as e:
+            logger.error(f"Failed to save the app paths: {e}")
 
     def _use_command_grammar(self) -> None:
         """Restricts speech recognition to the commands in the registry and the built-in ones,

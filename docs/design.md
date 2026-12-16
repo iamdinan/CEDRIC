@@ -35,6 +35,7 @@ IDLE ── "Cedric, open ..." in one breath ───────────�
 | `cedric/core/audio.py`, `stt.py`, `tts.py` | Microphone, speech recognition (Vosk), speech (SAPI5) |
 | `cedric/core/isolated.py` | Speech recognition in a separate process, for File Explorer mode |
 | `cedric/core/router.py`, `registry.py` | Matches text to the commands in `commands.yaml` |
+| `cedric/core/config.py` | Reads the configuration and the local files that override it |
 | `cedric/core/actions.py`, `priority.py` | Launches apps and URLs; process priority |
 | `cedric/core/explorer_window.py` | Reads and changes the folder shown in the Explorer window |
 | `cedric/modes/explorer_nav.py` | File Explorer mode |
@@ -72,6 +73,7 @@ IDLE ── "Cedric, open ..." in one breath ───────────�
 ### Launching
 
 - **Programs are never run without a "yes"** in Explorer mode, and Cedric does not quit by voice without one.
+- **App paths are saved in `settings.local.yaml`**, not in `settings.yaml`, so that nobody commits the folders of their own PC.
 - **Launches go through `normal_priority()`**, because programs inherit Cedric's below-normal priority.
 
 ## Known limitations
